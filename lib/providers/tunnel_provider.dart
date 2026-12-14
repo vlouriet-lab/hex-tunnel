@@ -1,11 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
-import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/app_connection_mode.dart';
 import '../models/custom_key_source.dart';
@@ -26,6 +26,7 @@ import '../services/key_loader_service.dart';
 import '../services/adaptive_tunnel_policy.dart';
 import '../services/singbox_service.dart';
 import '../services/smart_routing_service.dart';
+import '../services/subscription_service.dart';
 import '../services/uri_parser.dart';
 
 enum AutoSelectionScope {
@@ -96,14 +97,18 @@ class TunnelProvider extends ChangeNotifier {
       _deblockerTransportValidationService =
       const DeblockerTransportValidationService();
   final SmartRoutingService _smartRoutingService = SmartRoutingService();
+  final SubscriptionService _subscriptionService = const SubscriptionService();
   static final FlutterSecureStorage _secureStorage = FlutterSecureStorage(
     aOptions: const AndroidOptions(encryptedSharedPreferences: true),
   );
+  static const int _maxTrackedKeyEntries = 2000;
+  static const Duration _savePrefsDebounceDuration = Duration(milliseconds: 250);
   static const _rogerCode = 'RR';
   static const _rogerName = 'Роджер';
   static const _rogerFlag = '🏴‍☠️';
 
   TunnelStatus _status = const TunnelStatus();
+  DateTime? _connectedSince;
   AppConnectionMode _connectionMode = AppConnectionMode.tunnel;
   OfflineDeblockProfile _offlineDeblockProfile = OfflineDeblockProfile.hybrid;
   OfflineDeblockSettings _offlineDeblockCustomSettings =
@@ -194,14 +199,37 @@ class TunnelProvider extends ChangeNotifier {
   Set<String> _govFailedKeys = {};
 
   CustomKeySourceService? _customKeySourceService;
+  final Set<String> _refreshingCustomSourceIds = <String>{};
 
   StreamSubscription<TunnelStatus>? _statusSub;
+  StreamSubscription<String>? _deepLinkSub;
+  String? _pendingDeepLink;
+  bool _isDisposed = false;
+  Timer? _savePrefsDebounce;
 
   static const _maxGoogleFailoverAttempts = 5;
+
+  @override
+  void notifyListeners() {
+    if (_isDisposed) return;
+    super.notifyListeners();
+  }
 
   // ── Getters ───────────────────────────────────────────────────────────────
 
   TunnelStatus get status => _status;
+  DateTime? get connectedSince => _connectedSince;
+  bool get useManualProfile => _useManualProfile;
+  CustomKeySource? get activeCustomSource {
+    if (!_useManualProfile || _selectedManualProfile == null) return null;
+    final raw = _selectedManualProfile!.rawUri;
+    for (final group in _customSourceGroups.values) {
+      if (group.profiles.any((p) => p.rawUri == raw)) {
+        return group.source;
+      }
+    }
+    return null;
+  }
   TunnelStatus get effectiveStatus {
     if (!isTemporarilyPaused || _status.state != TunnelState.stopped) {
       return _status;
@@ -222,6 +250,16 @@ class TunnelProvider extends ChangeNotifier {
       _enableAllowlistedIngressDelivery;
   bool get hasConfiguredIngressControlPlane =>
       _deblockerIngressBundleService.hasConfiguredRemoteSources;
+  bool get hasPinnedIngressPublicKeys =>
+      _deblockerIngressBundleService.hasPinnedPublicKeys;
+  int get configuredIngressServerCount =>
+      _deblockerIngressBundleService.configuredServerCount;
+  String? get pendingDeepLink => _pendingDeepLink;
+  bool isRefreshingCustomSource(String sourceId) =>
+      _refreshingCustomSourceIds.contains(sourceId);
+  bool get willInvertOnlySelectedOnBypass =>
+      _splitTunnelingMode == SplitTunnelingMode.onlySelected &&
+      _splitTunnelPackages.isNotEmpty;
   bool get strictAllowlistModeEnabled => _strictAllowlistModeEnabled;
   bool get isRefreshingIngressBundle => _isRefreshingIngressBundle;
   String? get ingressBundleRefreshError => _ingressBundleRefreshError;
@@ -423,7 +461,14 @@ class TunnelProvider extends ChangeNotifier {
     await _loadPrefs();
     await _bootstrapCachedIngressBundle(notify: true);
     _listenStatus();
+    _listenDeepLinks();
     await _syncRuntimeStatus();
+    // Проверяем initial deep link (если приложение открыто по happ://, hextunnel://, sub://, ssconf://)
+    final initialLink = await _singbox.getInitialDeepLink();
+    if (initialLink != null && initialLink.isNotEmpty) {
+      _pendingDeepLink = initialLink;
+      notifyListeners();
+    }
     // При каждом запуске обязательно обновляем ключи с основного источника.
     // Кэш используется только как мгновенный старт до прихода свежих данных.
     if (_autoProfiles.isEmpty) {
@@ -442,6 +487,28 @@ class TunnelProvider extends ChangeNotifier {
         allowReserveSources: false,
       ),
     );
+  }
+
+  void _listenDeepLinks() {
+    _deepLinkSub?.cancel();
+    _deepLinkSub = _singbox.deepLinkStream.listen(
+      (link) {
+        final trimmed = link.trim();
+        if (trimmed.isEmpty) return;
+        _pendingDeepLink = trimmed;
+        notifyListeners();
+      },
+      onError: (Object e) {
+        debugPrint('TunnelProvider: deepLinkStream error: $e');
+      },
+    );
+  }
+
+  /// Забирает ожидающий обработки deep link (и очищает буфер).
+  String? consumePendingDeepLink() {
+    final link = _pendingDeepLink;
+    _pendingDeepLink = null;
+    return link;
   }
 
   void _listenStatus() {
@@ -501,6 +568,12 @@ class TunnelProvider extends ChangeNotifier {
         errorMessage: normalizedError,
         statusText: _statusTextForMode(s),
       );
+      if (s.state == TunnelState.connected) {
+        _connectedSince ??= DateTime.now();
+      } else if (s.state == TunnelState.stopped ||
+          s.state == TunnelState.error) {
+        _connectedSince = null;
+      }
       if (s.state != TunnelState.connected ||
           !_shouldMonitorRuntimeHealthForCurrentMode()) {
         _stopRuntimeHealthMonitor(resetFailures: false);
@@ -541,6 +614,7 @@ class TunnelProvider extends ChangeNotifier {
   }
 
   void _resetToStopped() {
+    _connectedSince = null;
     _connectWatchdog?.cancel();
     _connectWatchdog = null;
     _stopRuntimeHealthMonitor();
@@ -854,6 +928,9 @@ class TunnelProvider extends ChangeNotifier {
       final runtimeStatus = await _singbox.getStatus();
       if (runtimeStatus.state != TunnelState.stopped) {
         _status = runtimeStatus.copyWith(routingMode: _routingMode);
+        if (runtimeStatus.state == TunnelState.connected) {
+          _connectedSince ??= DateTime.now();
+        }
         if (runtimeStatus.state == TunnelState.connected &&
             _shouldMonitorRuntimeHealthForCurrentMode()) {
           _startRuntimeHealthMonitor();
@@ -867,9 +944,11 @@ class TunnelProvider extends ChangeNotifier {
 
       final isActuallyRunning = await _singbox.isRunning();
       if (!isActuallyRunning) {
+        _connectedSince = null;
         return;
       }
 
+      _connectedSince ??= DateTime.now();
       _status = TunnelStatus(
         state: TunnelState.connected,
         statusText: _connectedStatusText(),
@@ -2816,9 +2895,9 @@ class TunnelProvider extends ChangeNotifier {
     _evictExpiredCrossBorderPressure();
     final successes = _successCounts[profile.countryCode] ?? 0;
     final historyBonus = (successes ~/ 3) * 50;
-    final uri = profile.profile.rawUri;
-    final keySuccess = _keySuccessCounts[uri] ?? 0;
-    final keyFailures = _keyFailureCounts[uri] ?? 0;
+    final keyId = _uriKey(profile.profile.rawUri);
+    final keySuccess = _keySuccessCounts[keyId] ?? 0;
+    final keyFailures = _keyFailureCounts[keyId] ?? 0;
     final keyBonus = keySuccess * 30;
     final keyPenalty = keyFailures * 40;
     final reputation = _profileReputationScore(profile.profile);
@@ -3322,11 +3401,13 @@ class TunnelProvider extends ChangeNotifier {
   }
 
   bool _isInCooldown(ProxyProfile profile) {
-    final until = _keyCooldownUntilMs[profile.rawUri] ?? 0;
+    final key = _uriKey(profile.rawUri);
+    if (key.isEmpty) return false;
+    final until = _keyCooldownUntilMs[key] ?? 0;
     if (until <= 0) return false;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (until <= now) {
-      _keyCooldownUntilMs.remove(profile.rawUri);
+      _keyCooldownUntilMs.remove(key);
       return false;
     }
     return true;
@@ -3571,33 +3652,42 @@ class TunnelProvider extends ChangeNotifier {
     }
   }
 
+  /// Хешированный идентификатор прокси-ключа для хранения статистики/репутации
+  /// в SharedPreferences без утечки паролей, UUID и токенов в открытом виде.
+  static String _uriKey(String rawUri) {
+    if (rawUri.isEmpty) return '';
+    if (rawUri.startsWith('h:') && rawUri.length == 26) return rawUri;
+    final digest = sha256.convert(utf8.encode(rawUri)).toString();
+    return 'h:${digest.substring(0, 24)}';
+  }
+
   /// Помечает активный ключ как постоянно непригодный для RU-региона
   /// (gov-проба провалилась). Такой ключ никогда больше не выбирается.
   void _markActiveKeyGovFailed() {
     if (_useManualProfile) {
       final manual = _selectedManualProfile;
       if (manual != null && manual.rawUri.isNotEmpty) {
-        _govFailedKeys.add(manual.rawUri);
+        _govFailedKeys.add(_uriKey(manual.rawUri));
         _markKeyFailure(manual);
       }
-      unawaited(_savePrefs());
+      _scheduleSavePrefs();
       return;
     }
     final auto = activeAutoProfile;
     if (auto != null && auto.profile.rawUri.isNotEmpty) {
-      _govFailedKeys.add(auto.profile.rawUri);
+      _govFailedKeys.add(_uriKey(auto.profile.rawUri));
       _markKeyFailure(auto.profile);
     }
-    unawaited(_savePrefs());
+    _scheduleSavePrefs();
   }
 
   bool _isGovFailedKey(ProxyProfile profile) {
     return profile.rawUri.isNotEmpty &&
-        _govFailedKeys.contains(profile.rawUri);
+        _govFailedKeys.contains(_uriKey(profile.rawUri));
   }
 
   void _markKeySuccess(ProxyProfile profile) {
-    final key = profile.rawUri;
+    final key = _uriKey(profile.rawUri);
     if (key.isEmpty) return;
 
     final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -3615,11 +3705,12 @@ class TunnelProvider extends ChangeNotifier {
       _keyFailureCounts.remove(key);
     }
     _keyCooldownUntilMs.remove(key);
-    unawaited(_savePrefs());
+    _pruneKeyMapsIfNeeded();
+    _scheduleSavePrefs();
   }
 
   void _markKeyFailure(ProxyProfile profile) {
-    final key = profile.rawUri;
+    final key = _uriKey(profile.rawUri);
     if (key.isEmpty) return;
 
     final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -3639,11 +3730,12 @@ class TunnelProvider extends ChangeNotifier {
         .millisecondsSinceEpoch;
     _keyCooldownUntilMs[key] = until;
 
-    unawaited(_savePrefs());
+    _pruneKeyMapsIfNeeded();
+    _scheduleSavePrefs();
   }
 
   int _profileReputationScore(ProxyProfile profile) {
-    final key = profile.rawUri;
+    final key = _uriKey(profile.rawUri);
     if (key.isEmpty) {
       return RelayReputation.defaultScore;
     }
@@ -3754,6 +3846,20 @@ class TunnelProvider extends ChangeNotifier {
 
   // ── Settings ──────────────────────────────────────────────────────────────
 
+  Future<void> _restartActiveTunnel() async {
+    if (_isToggling) return;
+    if (_connectionMode != AppConnectionMode.tunnel) return;
+    if (!_status.state.isActive) return;
+    _isToggling = true;
+    try {
+      // HexVpnService сериализует ACTION_START через lifecycleMutex и атомарно
+      // пересоздаёт активный туннель без гонок и разрыва состояния.
+      await _start(null);
+    } finally {
+      _isToggling = false;
+    }
+  }
+
   Future<void> setRoutingMode(RoutingMode mode) async {
     if (_routingMode == mode) return;
     _routingMode = mode;
@@ -3762,17 +3868,16 @@ class TunnelProvider extends ChangeNotifier {
     notifyListeners();
 
     if (mode == RoutingMode.smart) {
-      final String path = await const MethodChannel('hex_decensor/singbox').invokeMethod('getAppDir');
-      final appDir = Directory(path);
-      if (!_smartRoutingService.hasRuleSet(appDir.path)) {
-        updateSmartRoutingDataset();
-      } else if (_status.state == TunnelState.connected && _connectionMode == AppConnectionMode.tunnel) {
-        await toggleConnection(null);
-        await toggleConnection(null);
+      final path = await _singbox.getAppDir();
+      if (path != null && !_smartRoutingService.hasRuleSet(path)) {
+        unawaited(updateSmartRoutingDataset());
+      } else if (_status.state == TunnelState.connected &&
+          _connectionMode == AppConnectionMode.tunnel) {
+        await _restartActiveTunnel();
       }
-    } else if (_status.state == TunnelState.connected && _connectionMode == AppConnectionMode.tunnel) {
-      await toggleConnection(null);
-      await toggleConnection(null);
+    } else if (_status.state == TunnelState.connected &&
+        _connectionMode == AppConnectionMode.tunnel) {
+      await _restartActiveTunnel();
     }
   }
 
@@ -3922,6 +4027,12 @@ class TunnelProvider extends ChangeNotifier {
     }
 
     if (enabled) {
+      // Защита от инверсии политики (SEC-06b): если ранее был режим «только выбранные»,
+      // сбрасываем прежний список, чтобы выбранные «только через VPN» приложения
+      // случайно не стали исключениями (bypass).
+      if (_splitTunnelingMode == SplitTunnelingMode.onlySelected) {
+        _splitTunnelPackages.clear();
+      }
       if (_splitTunnelingMode != SplitTunnelingMode.exceptSelected) {
         _splitTunnelingMode = SplitTunnelingMode.exceptSelected;
       }
@@ -4058,6 +4169,34 @@ class TunnelProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  void selectScopeForHome(AutoSelectionScope scope) {
+    if (scope == AutoSelectionScope.russia) {
+      selectRussiaForHome();
+      return;
+    }
+    _useManualProfile = false;
+    _selectedManualProfile = null;
+    _selectionNotice = '';
+    _homeSelectionScope = scope;
+
+    final preferredCountry = scope == AutoSelectionScope.whiteList
+        ? _selectedWhiteListCountryCode
+        : _selectedAllCountryCode;
+    final candidates = _sortProfilesByStability(
+      _profilesForScope(scope, countryCode: preferredCountry),
+    );
+    if (candidates.isNotEmpty) {
+      _setSelectedAutoProfile(candidates.first);
+    } else {
+      final fallback = _bestProfileForCurrentSelection();
+      if (fallback != null) {
+        _setSelectedAutoProfile(fallback);
+      }
+    }
+    _savePrefs();
+    notifyListeners();
+  }
+
   void selectRussiaForHome() {
     _useManualProfile = false;
     _selectedManualProfile = null;
@@ -4125,8 +4264,11 @@ class TunnelProvider extends ChangeNotifier {
     _govFailedKeys.clear();
 
     final prefs = await SharedPreferences.getInstance();
-    await _secureStorage.delete(key: _kAutoProfilesSecure);
-    await _secureStorage.delete(key: _kManualProfilesSecure);
+    await _safeSecureDelete(_kAutoProfilesSecure);
+    await _safeSecureDelete(_kManualProfilesSecure);
+    await _safeSecureDelete(_kSelectedManualUriSecure);
+    await _safeSecureDelete(_kSelectedAutoRawUriSecure);
+    await _deleteAutoProfilesCacheFile();
     await prefs.remove(_kAutoProfiles);
     await prefs.remove(_kManualProfiles);
     await prefs.remove(_kCacheTime);
@@ -4308,6 +4450,251 @@ class TunnelProvider extends ChangeNotifier {
     }
   }
 
+  /// Умный импорт в 1 клик: автоматически распознаёт одиночный VPN-ключ
+  /// (`vless://`, `awg://`, `ss://`, ...) либо Happ-совместимую ссылку подписки
+  /// (`https://...`, `happ://add/...`, `hextunnel://import/...`, `sub://...`, `ssconf://...`).
+  Future<
+      ({
+        bool ok,
+        String message,
+        CustomKeySource? source,
+        ProxyProfile? profile,
+      })> importFromLinkOrUri(
+    String rawInput, {
+    String? customName,
+    KeyListType listType = KeyListType.blackList,
+    bool allowInsecureHttp = false,
+  }) async {
+    final trimmed = rawInput.trim();
+    if (trimmed.isEmpty) {
+      return (
+        ok: false,
+        message: 'Пустая строка для импорта',
+        source: null,
+        profile: null,
+      );
+    }
+
+    // 1. Одиночный VPN-ключ
+    if (UriParser.isSupported(trimmed)) {
+      final err = addManualProfile(trimmed);
+      if (err != null) {
+        return (ok: false, message: err, source: null, profile: null);
+      }
+      final added = _manualProfiles.isNotEmpty ? _manualProfiles.last : null;
+      return (
+        ok: true,
+        message: 'Ключ добавлен: ${added?.displayNameClean ?? ''}',
+        source: null,
+        profile: added,
+      );
+    }
+
+    // 2. Ссылка подписки / deep link (Happ / Marzban / Remnawave / 3X-UI / Outline)
+    if (!SubscriptionService.isSubscriptionLink(trimmed)) {
+      return (
+        ok: false,
+        message:
+            'Не удалось распознать ключ или ссылку подписки (ожидается vless://, awg://, https://, happ://add/...)',
+        source: null,
+        profile: null,
+      );
+    }
+
+    final service = _customKeySourceService;
+    if (service == null) {
+      return (
+        ok: false,
+        message: 'Хранилище источников ещё не инициализировано',
+        source: null,
+        profile: null,
+      );
+    }
+
+    try {
+      final fetchResult = await _subscriptionService.fetchSubscription(
+        trimmed,
+        allowInsecureHttp: allowInsecureHttp,
+      );
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final meta = fetchResult.metadata;
+      final existing = service.findByUrl(fetchResult.resolvedUrl);
+      final derivedName = (customName != null && customName.trim().isNotEmpty)
+          ? customName.trim()
+          : (meta.profileTitle?.trim().isNotEmpty == true
+              ? meta.profileTitle!.trim()
+              : (Uri.tryParse(fetchResult.resolvedUrl)?.host ?? 'Подписка'));
+
+      final CustomKeySource savedSource;
+      if (existing != null) {
+        savedSource = existing.copyWith(
+          name: (customName != null && customName.trim().isNotEmpty)
+              ? customName.trim()
+              : (existing.name.trim().isEmpty ? derivedName : existing.name),
+          type: CustomSourceType.subscription,
+          url: fetchResult.resolvedUrl,
+          enabled: true,
+          lastFetchTimestampMs: nowMs,
+          lastKeyCount: fetchResult.profiles.length,
+          lastErrorMessage: null,
+          profileTitle: meta.profileTitle ?? existing.profileTitle,
+          uploadBytes: meta.uploadBytes,
+          downloadBytes: meta.downloadBytes,
+          totalBytes: meta.totalBytes,
+          expireTimestampSec: meta.expireTimestampSec,
+          updateIntervalHours:
+              meta.updateIntervalHours ?? existing.updateIntervalHours,
+          webPageUrl: meta.webPageUrl ?? existing.webPageUrl,
+          supportUrl: meta.supportUrl ?? existing.supportUrl,
+          announce: meta.announce ?? existing.announce,
+          allowInsecureHttp: allowInsecureHttp,
+        );
+        await service.updateSource(savedSource);
+      } else {
+        savedSource = CustomKeySource(
+          id: 'sub_${nowMs}_${fetchResult.resolvedUrl.hashCode.abs()}',
+          name: derivedName,
+          type: CustomSourceType.subscription,
+          url: fetchResult.resolvedUrl,
+          listType: listType,
+          enabled: true,
+          lastFetchTimestampMs: nowMs,
+          lastKeyCount: fetchResult.profiles.length,
+          lastErrorMessage: null,
+          profileTitle: meta.profileTitle,
+          uploadBytes: meta.uploadBytes,
+          downloadBytes: meta.downloadBytes,
+          totalBytes: meta.totalBytes,
+          expireTimestampSec: meta.expireTimestampSec,
+          updateIntervalHours: meta.updateIntervalHours,
+          webPageUrl: meta.webPageUrl,
+          supportUrl: meta.supportUrl,
+          announce: meta.announce,
+          allowInsecureHttp: allowInsecureHttp,
+        );
+        await service.addSource(savedSource);
+      }
+
+      _customSourceGroups[savedSource.id] = CustomSourceProfilesGroup(
+        source: savedSource,
+        profiles: fetchResult.profiles,
+      );
+      _restoreDeferredManualProfileSelection();
+      _reconcileSelectedManualProfile();
+      notifyListeners();
+
+      return (
+        ok: true,
+        message: existing != null
+            ? 'Подписка «${savedSource.displayTitle}» обновлена (${fetchResult.profiles.length} ключей)'
+            : 'Подписка «${savedSource.displayTitle}» добавлена (${fetchResult.profiles.length} ключей)',
+        source: savedSource,
+        profile: fetchResult.profiles.isNotEmpty
+            ? fetchResult.profiles.first
+            : null,
+      );
+    } on SubscriptionException catch (e) {
+      return (ok: false, message: e.message, source: null, profile: null);
+    } catch (e) {
+      return (
+        ok: false,
+        message: 'Ошибка импорта подписки: $e',
+        source: null,
+        profile: null,
+      );
+    }
+  }
+
+  /// Точечное обновление одной пользовательской подписки/источника.
+  Future<({bool ok, String message, int keyCount})> refreshCustomKeySource(
+    String sourceId,
+  ) async {
+    final service = _customKeySourceService;
+    if (service == null) {
+      return (ok: false, message: 'Сервис источников не готов', keyCount: 0);
+    }
+    final source = service.getAllSources().cast<CustomKeySource?>().firstWhere(
+          (s) => s?.id == sourceId,
+          orElse: () => null,
+        );
+    if (source == null) {
+      return (ok: false, message: 'Источник не найден', keyCount: 0);
+    }
+    if (_refreshingCustomSourceIds.contains(sourceId)) {
+      return (ok: false, message: 'Обновление уже выполняется', keyCount: 0);
+    }
+
+    _refreshingCustomSourceIds.add(sourceId);
+    notifyListeners();
+    try {
+      final loaded = await _fetchSingleCustomSource(source, <String>{});
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      await service.updateSourceFetchInfo(
+        source.id,
+        keyCount: loaded.profiles.length,
+        timestampMs: nowMs,
+        errorMessage: null,
+        profileTitle: loaded.metadata?.profileTitle,
+        uploadBytes: loaded.metadata?.uploadBytes,
+        downloadBytes: loaded.metadata?.downloadBytes,
+        totalBytes: loaded.metadata?.totalBytes,
+        expireTimestampSec: loaded.metadata?.expireTimestampSec,
+        updateIntervalHours: loaded.metadata?.updateIntervalHours,
+        webPageUrl: loaded.metadata?.webPageUrl,
+        supportUrl: loaded.metadata?.supportUrl,
+        announce: loaded.metadata?.announce,
+        updateSubscriptionMetadata: loaded.metadata != null,
+      );
+      final updatedSource = service
+              .getAllSources()
+              .cast<CustomKeySource?>()
+              .firstWhere((s) => s?.id == sourceId, orElse: () => null) ??
+          source;
+      _customSourceGroups[sourceId] = CustomSourceProfilesGroup(
+        source: updatedSource,
+        profiles: loaded.profiles,
+      );
+      _restoreDeferredManualProfileSelection();
+      _reconcileSelectedManualProfile();
+      return (
+        ok: true,
+        message:
+            '«${updatedSource.displayTitle}»: загружено ключей — ${loaded.profiles.length}',
+        keyCount: loaded.profiles.length,
+      );
+    } catch (e) {
+      final msg = e is SubscriptionException ? e.message : e.toString();
+      await service.updateSourceFetchInfo(
+        source.id,
+        keyCount: 0,
+        timestampMs: DateTime.now().millisecondsSinceEpoch,
+        errorMessage: msg,
+      );
+      _customSourceGroups[sourceId] = CustomSourceProfilesGroup(
+        source: source.copyWith(lastErrorMessage: msg),
+        profiles: const <ProxyProfile>[],
+        errorMessage: msg,
+      );
+      return (ok: false, message: msg, keyCount: 0);
+    } finally {
+      _refreshingCustomSourceIds.remove(sourceId);
+      notifyListeners();
+    }
+  }
+
+  /// Автоматически обновляет подписки, у которых истёк `Profile-Update-Interval`.
+  Future<void> refreshDueSubscriptions() async {
+    final service = _customKeySourceService;
+    if (service == null) return;
+    final due = service
+        .getEnabledSources()
+        .where((s) => s.isDueForAutoRefresh())
+        .toList(growable: false);
+    for (final src in due) {
+      await refreshCustomKeySource(src.id);
+    }
+  }
+
   Future<void> _refreshCustomSourceProfilesCore({
     void Function(String message)? onProgress,
   }) async {
@@ -4333,29 +4720,41 @@ class TunnelProvider extends ChangeNotifier {
 
     for (var i = 0; i < enabled.length; i++) {
       final source = enabled[i];
-      onProgress
-          ?.call('Мои источники: ${source.name} (${i + 1}/${enabled.length})…');
+      onProgress?.call(
+        'Мои источники: ${source.displayTitle} (${i + 1}/${enabled.length})…',
+      );
       try {
-        final content = await _readCustomSourceContent(source);
-        final parsed = _parseProfilesFromCustomSource(
-          content,
-          seen,
-          type: source.type,
-        );
-        groups[source.id] = CustomSourceProfilesGroup(
-          source: source,
-          profiles: parsed,
-        );
+        final loaded = await _fetchSingleCustomSource(source, seen);
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
         await service.updateSourceFetchInfo(
           source.id,
-          keyCount: parsed.length,
-          timestampMs: DateTime.now().millisecondsSinceEpoch,
+          keyCount: loaded.profiles.length,
+          timestampMs: nowMs,
           errorMessage: null,
+          profileTitle: loaded.metadata?.profileTitle,
+          uploadBytes: loaded.metadata?.uploadBytes,
+          downloadBytes: loaded.metadata?.downloadBytes,
+          totalBytes: loaded.metadata?.totalBytes,
+          expireTimestampSec: loaded.metadata?.expireTimestampSec,
+          updateIntervalHours: loaded.metadata?.updateIntervalHours,
+          webPageUrl: loaded.metadata?.webPageUrl,
+          supportUrl: loaded.metadata?.supportUrl,
+          announce: loaded.metadata?.announce,
+          updateSubscriptionMetadata: loaded.metadata != null,
+        );
+        final refreshedSource = service
+                .getAllSources()
+                .cast<CustomKeySource?>()
+                .firstWhere((s) => s?.id == source.id, orElse: () => null) ??
+            source;
+        groups[source.id] = CustomSourceProfilesGroup(
+          source: refreshedSource,
+          profiles: loaded.profiles,
         );
       } catch (e) {
-        final message = e.toString();
+        final message = e is SubscriptionException ? e.message : e.toString();
         groups[source.id] = CustomSourceProfilesGroup(
-          source: source,
+          source: source.copyWith(lastErrorMessage: message),
           profiles: const [],
           errorMessage: message,
         );
@@ -4377,6 +4776,58 @@ class TunnelProvider extends ChangeNotifier {
       ..addAll(groups);
     _restoreDeferredManualProfileSelection();
     _reconcileSelectedManualProfile();
+  }
+
+  Future<({List<ProxyProfile> profiles, SubscriptionMetadata? metadata})>
+      _fetchSingleCustomSource(
+    CustomKeySource source,
+    Set<String> seen,
+  ) async {
+    switch (source.type) {
+      case CustomSourceType.url:
+      case CustomSourceType.subscription:
+        final rawUrl = source.url?.trim() ?? '';
+        if (rawUrl.isEmpty) {
+          throw const SubscriptionException('Пустой URL источника.');
+        }
+        final result = await _subscriptionService.fetchSubscription(
+          rawUrl,
+          allowInsecureHttp: source.allowInsecureHttp,
+        );
+        final deduped = <ProxyProfile>[];
+        for (final p in result.profiles) {
+          if (seen.add(p.rawUri)) {
+            deduped.add(p);
+          }
+        }
+        return (profiles: deduped, metadata: result.metadata);
+
+      case CustomSourceType.localFile:
+        final path = source.filePath?.trim() ?? '';
+        if (path.isEmpty) {
+          throw const SubscriptionException('Путь к локальному файлу пустой.');
+        }
+        final file = File(path);
+        if (!await file.exists()) {
+          throw const FileSystemException('Файл источника не найден');
+        }
+        final length = await file.length();
+        if (length > SubscriptionService.maxBodyBytes) {
+          throw const SubscriptionException('Слишком большой файл (лимит 5 МБ).');
+        }
+        final content = await file.readAsString();
+        final parsed = SubscriptionService.parsePayload(content);
+        final deduped = <ProxyProfile>[];
+        for (final p in parsed.profiles) {
+          if (seen.add(p.rawUri)) {
+            deduped.add(p);
+          }
+        }
+        return (
+          profiles: deduped,
+          metadata: parsed.inlineMetadata.isEmpty ? null : parsed.inlineMetadata,
+        );
+    }
   }
 
   ProxyProfile? _findSelectableManualProfile(String rawUri) {
@@ -4429,517 +4880,6 @@ class TunnelProvider extends ChangeNotifier {
     _useManualProfile = false;
   }
 
-  Future<String> _readCustomSourceContent(CustomKeySource source) async {
-    switch (source.type) {
-      case CustomSourceType.url:
-        final rawUrl = source.url?.trim() ?? '';
-        if (rawUrl.isEmpty) {
-          throw const FormatException('Пустой URL источника.');
-        }
-        final fetchUrl = _normalizeDynamicSchemeUrl(rawUrl);
-        final uri = Uri.tryParse(fetchUrl);
-        if (uri == null || uri.scheme.toLowerCase() != 'https') {
-          throw const FormatException(
-            'Источник должен использовать https:// '
-            '(или динамические схемы: ssconf://, sub://)',
-          );
-        }
-        final response = await http.get(
-          uri,
-          headers: {'User-Agent': 'clash.meta', 'Accept': '*/*'},
-        ).timeout(const Duration(seconds: 30));
-        if (response.statusCode != 200) {
-          throw HttpException('HTTP ${response.statusCode}');
-        }
-        if (response.bodyBytes.length > 5 * 1024 * 1024) {
-          throw const FormatException('Слишком большой источник (лимит 5MB).');
-        }
-        return response.body;
-
-      case CustomSourceType.subscription:
-        // Динамическая подписка — ответ может быть Base64, plain-text или SIP008 JSON.
-        final rawSubUrl = source.url?.trim() ?? '';
-        if (rawSubUrl.isEmpty) {
-          throw const FormatException('Пустой URL подписки.');
-        }
-        final subUrl = _normalizeDynamicSchemeUrl(rawSubUrl);
-        final subUri = Uri.tryParse(subUrl);
-        if (subUri == null ||
-            (subUri.scheme.toLowerCase() != 'https' &&
-                subUri.scheme.toLowerCase() != 'http')) {
-          throw const FormatException(
-            'URL подписки должен начинаться с https:// или http:// '
-            '(или динамические схемы: ssconf://, sub://)',
-          );
-        }
-        final subResponse = await http.get(
-          subUri,
-          headers: {
-            'User-Agent': 'clash.meta',
-            'Accept': '*/*',
-          },
-        ).timeout(const Duration(seconds: 30));
-        if (subResponse.statusCode != 200) {
-          throw HttpException('HTTP ${subResponse.statusCode}');
-        }
-        if (subResponse.bodyBytes.length > 5 * 1024 * 1024) {
-          throw const FormatException('Слишком большой источник (лимит 5MB).');
-        }
-        return subResponse.body;
-
-      case CustomSourceType.localFile:
-        final path = source.filePath?.trim() ?? '';
-        if (path.isEmpty) {
-          throw const FormatException('Путь к локальному файлу пустой.');
-        }
-        final file = File(path);
-        if (!await file.exists()) {
-          throw const FileSystemException('Файл источника не найден');
-        }
-        final length = await file.length();
-        if (length > 5 * 1024 * 1024) {
-          throw const FormatException('Слишком большой файл (лимит 5MB).');
-        }
-        return file.readAsString();
-    }
-  }
-
-  /// Автоматически декодирует Base64-контент подписки.
-  ///
-  /// Типичные форматы ответа subscription-эндпоинтов:
-  ///  - Один большой Base64-блок (стандарт Xray/V2RayN)
-  ///  - Base64-URL (с `-` вместо `+` и `_` вместо `/`)
-  ///  - Обычный текст с URI на каждой строке (возвращается как есть)
-  static String _decodeSubscriptionContent(String raw) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty) return raw;
-
-    // Если первая значимая строка уже URI — plain-text, декод не нужен.
-    final firstMeaningfulLine =
-        trimmed.split('\n').map((l) => l.trim()).firstWhere(
-              (l) => l.isNotEmpty && !l.startsWith('#'),
-              orElse: () => '',
-            );
-    if (firstMeaningfulLine.isNotEmpty &&
-        UriParser.isSupported(firstMeaningfulLine)) {
-      return trimmed;
-    }
-
-    // Убираем переносы — подписка обычно один непрерывный блок.
-    final compact = trimmed.replaceAll('\r', '').replaceAll('\n', '');
-
-    // Стандартный Base64
-    final decoded = _tryBase64Decode(compact);
-    if (decoded != null) return decoded;
-
-    // URL-safe Base64 (- → +, _ → /)
-    final urlSafe = compact.replaceAll('-', '+').replaceAll('_', '/');
-    final decodedUrlSafe = _tryBase64Decode(urlSafe);
-    if (decodedUrlSafe != null) return decodedUrlSafe;
-
-    // Не удалось декодировать — вернуть как есть.
-    return trimmed;
-  }
-
-  static String? _tryBase64Decode(String input) {
-    if (input.isEmpty) return null;
-    final padded = input.padRight(((input.length + 3) ~/ 4) * 4, '=');
-    try {
-      final bytes = base64.decode(padded);
-      final text = utf8.decode(bytes, allowMalformed: false);
-      if (text.contains('://')) return text;
-    } catch (_) {}
-    return null;
-  }
-
-  List<ProxyProfile> _parseProfilesFromCustomSource(
-    String content,
-    Set<String> seen, {
-    CustomSourceType type = CustomSourceType.url,
-  }) {
-    // Для подписок — пытаемся декодировать Base64 перед парсингом.
-    final workContent = type == CustomSourceType.subscription
-        ? _decodeSubscriptionContent(content)
-        : content;
-    final out = <ProxyProfile>[];
-
-    // SIP008 JSON (Shadowsocks Dynamic Configuration Format).
-    // Встречается в ssconf://-подписках и некоторых HTTP-эндпоинтах.
-    if (_looksLikeSip008Json(workContent)) {
-      _parseSip008Json(workContent, seen, out);
-      if (out.isNotEmpty) return out;
-    }
-
-    // Clash YAML — formат, возвращаемый многими провайдерами при
-    // User-Agent: clash.meta. Поддерживаем trojan, vless, ss.
-    if (_looksLikeClashYaml(workContent)) {
-      _parseClashYamlProxies(workContent, seen, out);
-      if (out.isNotEmpty) return out;
-    }
-
-    final lines = workContent.split('\n');
-    if (lines.length > 120000) {
-      throw const FormatException('Слишком много строк в источнике.');
-    }
-
-    for (final rawLine in lines) {
-      final line = rawLine.trim();
-      if (line.isEmpty || line.startsWith('#')) {
-        continue;
-      }
-      if (line.length > 8192) {
-        continue;
-      }
-      if (!UriParser.isSupported(line)) {
-        continue;
-      }
-      if (!seen.add(line)) {
-        continue;
-      }
-
-      final profile = UriParser.parse(line);
-      if (!profile.isValid) {
-        continue;
-      }
-      out.add(profile);
-    }
-
-    // Fallback: если построчный парсинг не нашёл URI (например, HTML-страница
-    // с URI, встроенными в разметку вместо plain-text), ищем URI регуляркой
-    // по всему телу ответа.
-    if (out.isEmpty) {
-      _extractEmbeddedUris(workContent, seen, out);
-    }
-
-    return out;
-  }
-
-  // Regex для поиска прокси-URI, встроенных в произвольный текст / HTML.
-  // Допустимые символы URI: всё кроме пробелов, кавычек, < > и управляющих символов.
-  static final _embeddedUriRegex = RegExp(
-    r'(?:vless|ss|trojan|tuic|vmess|hysteria2?|hy2|ssr|wireguard|wg|awg|socks5?|ssh)://[^\s"<>]+',
-    caseSensitive: false,
-  );
-
-  static void _extractEmbeddedUris(
-    String content,
-    Set<String> seen,
-    List<ProxyProfile> out,
-  ) {
-    // Сначала декодируем HTML-сущности, чтобы `&amp;` → `&` и т.п.
-    final decoded = content
-        .replaceAll('&amp;', '&')
-        .replaceAll('&lt;', '<')
-        .replaceAll('&gt;', '>')
-        .replaceAll('&quot;', '"')
-        .replaceAll('&#39;', "'");
-
-    for (final match in _embeddedUriRegex.allMatches(decoded)) {
-      var uri = match.group(0)!;
-      // Срезаем возможный «мусор» от HTML/разметки в конце URI
-      while (uri.isNotEmpty && ',;)>\'"'.contains(uri[uri.length - 1])) {
-        uri = uri.substring(0, uri.length - 1);
-      }
-      if (uri.length > 8192) continue;
-      if (!UriParser.isSupported(uri)) continue;
-      if (!seen.add(uri)) continue;
-      final profile = UriParser.parse(uri);
-      if (!profile.isValid) continue;
-      out.add(profile);
-    }
-  }
-
-  // ── Dynamic scheme helpers ─────────────────────────────────────────────
-
-  /// Нормализует URL, использующий динамические схемы подписок, в
-  /// стандартный https://-адрес:
-  /// - `ssconf://` → `https://`  (SIP008 Shadowsocks Dynamic Configuration)
-  /// - `sub://`    → base64-декодирование → реальный https://-URL
-  static String _normalizeDynamicSchemeUrl(String rawUrl) {
-    final t = rawUrl.trim();
-    final lower = t.toLowerCase();
-    if (lower.startsWith('ssconf://')) {
-      return 'https://${t.substring('ssconf://'.length)}';
-    }
-    if (lower.startsWith('sub://')) {
-      final encoded = t.substring('sub://'.length);
-      try {
-        final padded = encoded.padRight(((encoded.length + 3) ~/ 4) * 4, '=');
-        final decoded = utf8.decode(base64.decode(padded)).trim();
-        if (decoded.startsWith('http://') || decoded.startsWith('https://')) {
-          return decoded;
-        }
-      } catch (_) {}
-      // Не удалось декодировать — вернуть как есть (провалит валидацию).
-      return t;
-    }
-    return t;
-  }
-
-  /// Быстрая эвристика: является ли контент SIP008 JSON-конфигурацией.
-  static bool _looksLikeSip008Json(String content) {
-    final t = content.trimLeft();
-    return t.startsWith('{') &&
-        t.contains('"servers"') &&
-        t.contains('"server_port"');
-  }
-
-  /// Разбирает SIP008 JSON (Shadowsocks Dynamic Configuration) и добавляет
-  /// полученные серверы в [out] в виде ss:// профилей.
-  static void _parseSip008Json(
-    String content,
-    Set<String> seen,
-    List<ProxyProfile> out,
-  ) {
-    try {
-      final decoded = jsonDecode(content);
-      if (decoded is! Map<String, dynamic>) return;
-      final servers = decoded['servers'];
-      if (servers is! List) return;
-      for (final entry in servers) {
-        if (entry is! Map<String, dynamic>) continue;
-        final server = (entry['server'] as String?)?.trim() ?? '';
-        final portRaw = entry['server_port'];
-        final password = (entry['password'] as String?)?.trim() ?? '';
-        final method = (entry['method'] as String?)?.trim() ?? '';
-        final remarks =
-            ((entry['remarks'] as String?) ?? (entry['name'] as String?) ?? '')
-                .trim();
-        if (server.isEmpty || password.isEmpty || method.isEmpty) continue;
-        final port = portRaw is int ? portRaw : int.tryParse('$portRaw') ?? 0;
-        if (port <= 0 || port > 65535) continue;
-        final ssUri =
-            _buildSsUriFromSip008(method, password, server, port, remarks);
-        if (ssUri.isEmpty) continue;
-        if (!seen.add(ssUri)) continue;
-        final profile = UriParser.parse(ssUri);
-        if (!profile.isValid) continue;
-        out.add(profile);
-      }
-    } catch (_) {}
-  }
-
-  /// Строит ss:// URI в SIP002-формате из SIP008-параметров.
-  static String _buildSsUriFromSip008(
-    String method,
-    String password,
-    String server,
-    int port,
-    String remarks,
-  ) {
-    try {
-      // SIP002: ss://BASE64URL(method:password)@host:port[/#name]
-      final userinfo = base64Url
-          .encode(utf8.encode('$method:$password'))
-          .replaceAll('=', '');
-      final fragment =
-          remarks.isNotEmpty ? '#${Uri.encodeComponent(remarks)}' : '';
-      return 'ss://$userinfo@$server:$port$fragment';
-    } catch (_) {
-      return '';
-    }
-  }
-
-  // ── Clash YAML parser ────────────────────────────────────────────────────
-
-  /// Эвристика: похоже ли содержимое на конфиг Clash/Mihomo?
-  static bool _looksLikeClashYaml(String content) {
-    return (content.contains('\nproxies:\n') ||
-            content.startsWith('proxies:\n')) &&
-        RegExp(
-          r'^\s+type:\s*(trojan|vless|ss|vmess|hysteria2?|hy2)',
-          multiLine: true,
-        ).hasMatch(content);
-  }
-
-  /// Парсит блок `proxies:` из Clash/Mihomo YAML и добавляет
-  /// корректные URI-профили в [out].
-  static void _parseClashYamlProxies(
-    String content,
-    Set<String> seen,
-    List<ProxyProfile> out,
-  ) {
-    final lines = content.split('\n');
-    final blocks = <Map<String, String>>[];
-    Map<String, String>? current;
-    bool inProxies = false;
-    String? inSubKey;
-
-    for (final line in lines) {
-      // Верхний уровень «proxies:»
-      if (!inProxies && line.trimRight() == 'proxies:') {
-        inProxies = true;
-        continue;
-      }
-      if (!inProxies) continue;
-
-      // Конец секции proxies: новый ключ верхнего уровня
-      if (line.isNotEmpty &&
-          !line.startsWith(' ') &&
-          !line.startsWith('-') &&
-          !line.startsWith('\t')) {
-        if (current != null) {
-          blocks.add(current);
-          current = null;
-        }
-        inProxies = false;
-        continue;
-      }
-
-      // Новый элемент списка «- ...»
-      if (line.startsWith('- ')) {
-        if (current != null) blocks.add(current);
-        current = {};
-        inSubKey = null;
-        final rest = line.substring(2).trimLeft();
-        if (rest.startsWith('{')) {
-          _parseClashInlineProxy(rest, current);
-        } else {
-          _addClashYamlKV(rest, current, null);
-        }
-        continue;
-      }
-
-      if (current == null) continue;
-
-      // 2-space: поле прокси
-      if (line.startsWith('  ') && !line.startsWith('   ')) {
-        final kv = line.substring(2).trimRight();
-        final ci = kv.indexOf(':');
-        if (ci < 0) continue;
-        final key = kv.substring(0, ci).trim();
-        final val = kv.substring(ci + 1).trim();
-        if (val.isEmpty) {
-          inSubKey = key;
-        } else {
-          inSubKey = null;
-          current[key] = _unquoteYamlString(val);
-        }
-        continue;
-      }
-
-      // 4-space: поле вложенной секции (reality-opts, tcp-opts, …)
-      if (line.startsWith('    ') &&
-          !line.startsWith('     ') &&
-          inSubKey != null) {
-        _addClashYamlKV(line.substring(4).trimRight(), current, inSubKey);
-      }
-    }
-
-    if (current != null) blocks.add(current);
-
-    for (final block in blocks) {
-      try {
-        final uri = _buildUriFromClashProxy(block);
-        if (uri.isEmpty) continue;
-        if (!seen.add(uri)) continue;
-        final profile = UriParser.parse(uri);
-        if (!profile.isValid) continue;
-        out.add(profile);
-      } catch (_) {}
-    }
-  }
-
-  static void _addClashYamlKV(
-    String kvLine,
-    Map<String, String> map,
-    String? prefix,
-  ) {
-    final ci = kvLine.indexOf(':');
-    if (ci <= 0) return;
-    final key = kvLine.substring(0, ci).trim();
-    if (key.isEmpty) return;
-    final value = _unquoteYamlString(kvLine.substring(ci + 1).trim());
-    map[prefix != null ? '$prefix.$key' : key] = value;
-  }
-
-  static void _parseClashInlineProxy(String inline, Map<String, String> map) {
-    final body = inline.startsWith('{') && inline.contains('}')
-        ? inline.substring(1, inline.lastIndexOf('}'))
-        : inline;
-    var depth = 0;
-    var start = 0;
-    final parts = <String>[];
-    for (var i = 0; i < body.length; i++) {
-      final c = body[i];
-      if (c == '{' || c == '[') {
-        depth++;
-      } else if (c == '}' || c == ']') {
-        depth--;
-      } else if (c == ',' && depth == 0) {
-        parts.add(body.substring(start, i).trim());
-        start = i + 1;
-      }
-    }
-    if (start < body.length) parts.add(body.substring(start).trim());
-    for (final part in parts) {
-      _addClashYamlKV(part, map, null);
-    }
-  }
-
-  static String _unquoteYamlString(String s) {
-    final t = s.trim();
-    if (t.length >= 2 && t.startsWith("'") && t.endsWith("'")) {
-      return t.substring(1, t.length - 1);
-    }
-    if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
-      return t.substring(1, t.length - 1);
-    }
-    return t;
-  }
-
-  static String _buildUriFromClashProxy(Map<String, String> proxy) {
-    final type = (proxy['type'] ?? '').toLowerCase().trim();
-    final rawName = proxy['name'] ?? '';
-    final fragment =
-        rawName.isNotEmpty ? '#${Uri.encodeComponent(rawName)}' : '';
-    final server = proxy['server'] ?? '';
-    final port = proxy['port'] ?? '';
-    if (server.isEmpty || port.isEmpty) return '';
-
-    switch (type) {
-      case 'trojan':
-        final password = proxy['password'] ?? '';
-        if (password.isEmpty) return '';
-        final sni = proxy['sni'] ?? server;
-        return 'trojan://$password@$server:$port'
-            '?sni=${Uri.encodeComponent(sni)}';
-
-      case 'vless':
-        final uuid = proxy['uuid'] ?? '';
-        if (uuid.isEmpty) return '';
-        final hasReality = proxy.containsKey('reality-opts.public-key');
-        final security =
-            hasReality ? 'reality' : (proxy['tls'] == 'true' ? 'tls' : 'none');
-        // Clash YAML использует «servername» для SNI в vless, не «sni»
-        final sni = proxy['servername'] ?? proxy['sni'] ?? '';
-        final pbk = proxy['reality-opts.public-key'] ?? '';
-        final sid = proxy['reality-opts.short-id'] ?? '';
-        final fpRaw = proxy['client-fingerprint'] ?? 'chrome';
-        final fp = fpRaw == 'random' ? 'chrome' : fpRaw;
-        final network = proxy['network'] ?? 'tcp';
-        final params = StringBuffer('security=$security&type=$network');
-        if (sni.isNotEmpty) params.write('&sni=${Uri.encodeComponent(sni)}');
-        if (pbk.isNotEmpty) params.write('&pbk=${Uri.encodeComponent(pbk)}');
-        if (sid.isNotEmpty) params.write('&sid=${Uri.encodeComponent(sid)}');
-        if (fp.isNotEmpty) params.write('&fp=${Uri.encodeComponent(fp)}');
-        return 'vless://$uuid@$server:$port?$params$fragment';
-
-      case 'ss':
-      case 'shadowsocks':
-        final password = proxy['password'] ?? '';
-        final method = proxy['cipher'] ?? proxy['method'] ?? '';
-        if (password.isEmpty || method.isEmpty) return '';
-        final userinfo = base64Url
-            .encode(utf8.encode('$method:$password'))
-            .replaceAll('=', '');
-        return 'ss://$userinfo@$server:$port$fragment';
-
-      default:
-        return '';
-    }
-  }
-
   void _normalizeSelectedAutoIndex() {
     final count = _filteredAutoProfiles.length;
     if (count == 0) {
@@ -4959,10 +4899,18 @@ class TunnelProvider extends ChangeNotifier {
   static const _kOfflineDeblockProfile = 'offline_deblock_profile';
   static const _kOfflineDeblockCustomSettings =
       'offline_deblock_custom_settings';
+  static const _kOfflineDeblockCustomSettingsSecure =
+      'offline_deblock_custom_settings_secure_v1';
   static const _kOfflineDeblockHybridSettings =
       'offline_deblock_hybrid_settings';
+  static const _kOfflineDeblockHybridSettingsSecure =
+      'offline_deblock_hybrid_settings_secure_v1';
   static const _kDeblockerRuntimeBundle = 'deblocker_runtime_bundle';
+  static const _kDeblockerRuntimeBundleSecure =
+      'deblocker_runtime_bundle_secure_v1';
   static const _kCachedIngressRuntimeBundle = 'cached_ingress_runtime_bundle';
+  static const _kCachedIngressRuntimeBundleSecure =
+      'cached_ingress_runtime_bundle_secure_v1';
   static const _kStrictAllowlistModeEnabled = 'strict_allowlist_mode_enabled';
 
   static const _kKeyListType = 'key_list_type';
@@ -4970,6 +4918,7 @@ class TunnelProvider extends ChangeNotifier {
   static const _kManualProfilesSecure = 'manual_profiles_secure_v1';
   static const _kAutoProfiles = 'auto_profiles_cache';
   static const _kAutoProfilesSecure = 'auto_profiles_secure_v1';
+  static const _kAutoProfilesCacheFileName = 'auto_profiles_cache.json';
   static const _kCacheTime = 'auto_profiles_cache_time';
   static const _kSelectedIdx = 'selected_auto_index';
   static const _kSplitTunnelMode = 'split_tunnel_mode';
@@ -4979,6 +4928,7 @@ class TunnelProvider extends ChangeNotifier {
   static const _kLanguageCode = 'language_code';
   static const _kUseManualProfile = 'use_manual_profile';
   static const _kSelectedManualUri = 'selected_manual_uri';
+  static const _kSelectedManualUriSecure = 'selected_manual_uri_secure_v1';
   static const _kSuccessCounts = 'geo_success_counts';
   static const _kKeySuccessCounts = 'key_success_counts';
   static const _kKeyFailureCounts = 'key_failure_counts';
@@ -5000,12 +4950,90 @@ class TunnelProvider extends ChangeNotifier {
   static const _kKeyConsecutiveFailures = 'key_consecutive_failures';
   static const _kGovFailedKeys = 'gov_failed_keys';
   static const _kSelectedAutoRawUri = 'selected_auto_raw_uri';
+  static const _kSelectedAutoRawUriSecure = 'selected_auto_raw_uri_secure_v1';
   static const _kHomeSelectionScope = 'home_selection_scope';
   static const _kSelectedAllCountryCode = 'selected_all_country_code';
   static const _kSelectedWhiteListCountryCode =
       'selected_white_list_country_code';
   static const _kSelectedRussiaListType = 'selected_russia_list_type';
   static const _cacheHardStaleTtlMs = 24 * 60 * 60 * 1000; // 24 h
+
+  Future<String?> _safeSecureRead(String key) async {
+    try {
+      return await _secureStorage.read(key: key);
+    } catch (e) {
+      debugPrint('TunnelProvider: secure read($key) failed: $e');
+      try {
+        await _secureStorage.delete(key: key);
+      } catch (_) {}
+      return null;
+    }
+  }
+
+  Future<bool> _safeSecureWrite(String key, String value) async {
+    try {
+      await _secureStorage.write(key: key, value: value);
+      return true;
+    } catch (e) {
+      debugPrint('TunnelProvider: secure write($key) failed: $e');
+      return false;
+    }
+  }
+
+  Future<void> _safeSecureDelete(String key) async {
+    try {
+      await _secureStorage.delete(key: key);
+    } catch (e) {
+      debugPrint('TunnelProvider: secure delete($key) failed: $e');
+    }
+  }
+
+  void _scheduleSavePrefs() {
+    if (_isDisposed) return;
+    _savePrefsDebounce?.cancel();
+    _savePrefsDebounce = Timer(_savePrefsDebounceDuration, () {
+      _savePrefsDebounce = null;
+      if (!_isDisposed) {
+        unawaited(_savePrefs());
+      }
+    });
+  }
+
+  void _pruneKeyMapsIfNeeded() {
+    void trimIntMap(Map<String, int> map) {
+      if (map.length <= _maxTrackedKeyEntries) return;
+      final excess = map.length - _maxTrackedKeyEntries;
+      final keysToRemove = map.keys.take(excess).toList(growable: false);
+      for (final k in keysToRemove) {
+        map.remove(k);
+      }
+    }
+
+    trimIntMap(_keySuccessCounts);
+    trimIntMap(_keyFailureCounts);
+    trimIntMap(_keyCooldownUntilMs);
+    trimIntMap(_keyReputationScores);
+    trimIntMap(_keyReputationUpdatedAtSec);
+    trimIntMap(_keyConsecutiveFailures);
+    if (_govFailedKeys.length > _maxTrackedKeyEntries) {
+      final keep = _govFailedKeys
+          .skip(_govFailedKeys.length - _maxTrackedKeyEntries)
+          .toSet();
+      _govFailedKeys = keep;
+    }
+  }
+
+  Map<String, int> _migrateHashedIntMap(Map<String, dynamic> decoded) {
+    final out = <String, int>{};
+    for (final entry in decoded.entries) {
+      final hashed = _uriKey(entry.key);
+      if (hashed.isEmpty) continue;
+      final val = (entry.value as num).toInt();
+      final existing = out[hashed];
+      out[hashed] = existing == null ? val : (val > existing ? val : existing);
+    }
+    return out;
+  }
 
   Future<void> _loadPrefs() async {
     final prefs = await SharedPreferences.getInstance();
@@ -5017,7 +5045,12 @@ class TunnelProvider extends ChangeNotifier {
       prefs.getString(_kOfflineDeblockProfile) ??
           OfflineDeblockProfile.hybrid.key,
     );
-    final customSettingsRaw = prefs.getString(_kOfflineDeblockCustomSettings);
+
+    // Загружаем чувствительные настройки WARP/Ingress из SecureStorage с
+    // автоматической однократной миграцией из открытых SharedPreferences.
+    final customSettingsRaw =
+        await _safeSecureRead(_kOfflineDeblockCustomSettingsSecure) ??
+            prefs.getString(_kOfflineDeblockCustomSettings);
     if (customSettingsRaw != null && customSettingsRaw.trim().isNotEmpty) {
       try {
         _offlineDeblockCustomSettings = OfflineDeblockSettings.fromJson(
@@ -5025,13 +5058,21 @@ class TunnelProvider extends ChangeNotifier {
             jsonDecode(customSettingsRaw) as Map<String, dynamic>,
           ),
         );
+        if (prefs.containsKey(_kOfflineDeblockCustomSettings)) {
+          if (await _safeSecureWrite(
+              _kOfflineDeblockCustomSettingsSecure, customSettingsRaw)) {
+            await prefs.remove(_kOfflineDeblockCustomSettings);
+          }
+        }
       } catch (_) {
         _offlineDeblockCustomSettings =
             const OfflineDeblockSettings.customDefault();
       }
     }
 
-    final hybridSettingsRaw = prefs.getString(_kOfflineDeblockHybridSettings);
+    final hybridSettingsRaw =
+        await _safeSecureRead(_kOfflineDeblockHybridSettingsSecure) ??
+            prefs.getString(_kOfflineDeblockHybridSettings);
     if (hybridSettingsRaw != null && hybridSettingsRaw.trim().isNotEmpty) {
       try {
         _offlineDeblockHybridSettings = OfflineDeblockSettings.fromJson(
@@ -5039,13 +5080,21 @@ class TunnelProvider extends ChangeNotifier {
             jsonDecode(hybridSettingsRaw) as Map<String, dynamic>,
           ),
         );
+        if (prefs.containsKey(_kOfflineDeblockHybridSettings)) {
+          if (await _safeSecureWrite(
+              _kOfflineDeblockHybridSettingsSecure, hybridSettingsRaw)) {
+            await prefs.remove(_kOfflineDeblockHybridSettings);
+          }
+        }
       } catch (_) {
         _offlineDeblockHybridSettings =
             OfflineDeblockSettings.forProfile(OfflineDeblockProfile.hybrid);
       }
     }
 
-    final runtimeBundleRaw = prefs.getString(_kDeblockerRuntimeBundle);
+    final runtimeBundleRaw =
+        await _safeSecureRead(_kDeblockerRuntimeBundleSecure) ??
+            prefs.getString(_kDeblockerRuntimeBundle);
     if (runtimeBundleRaw != null && runtimeBundleRaw.trim().isNotEmpty) {
       try {
         _deblockerRuntimeBundle = DeblockerRuntimeBundle.fromJson(
@@ -5053,13 +5102,20 @@ class TunnelProvider extends ChangeNotifier {
             jsonDecode(runtimeBundleRaw) as Map<String, dynamic>,
           ),
         );
+        if (prefs.containsKey(_kDeblockerRuntimeBundle)) {
+          if (await _safeSecureWrite(
+              _kDeblockerRuntimeBundleSecure, runtimeBundleRaw)) {
+            await prefs.remove(_kDeblockerRuntimeBundle);
+          }
+        }
       } catch (_) {
         _deblockerRuntimeBundle = null;
       }
     }
 
     final cachedIngressBundleRaw =
-        prefs.getString(_kCachedIngressRuntimeBundle);
+        await _safeSecureRead(_kCachedIngressRuntimeBundleSecure) ??
+            prefs.getString(_kCachedIngressRuntimeBundle);
     if (cachedIngressBundleRaw != null &&
         cachedIngressBundleRaw.trim().isNotEmpty) {
       try {
@@ -5068,6 +5124,12 @@ class TunnelProvider extends ChangeNotifier {
             jsonDecode(cachedIngressBundleRaw) as Map<String, dynamic>,
           ),
         );
+        if (prefs.containsKey(_kCachedIngressRuntimeBundle)) {
+          if (await _safeSecureWrite(
+              _kCachedIngressRuntimeBundleSecure, cachedIngressBundleRaw)) {
+            await prefs.remove(_kCachedIngressRuntimeBundle);
+          }
+        }
       } catch (_) {
         _cachedIngressRuntimeBundle = null;
       }
@@ -5081,7 +5143,6 @@ class TunnelProvider extends ChangeNotifier {
 
     _strictAllowlistModeEnabled =
         prefs.getBool(_kStrictAllowlistModeEnabled) ?? false;
-
 
     _routingMode = RoutingModeExt.fromKey(
       prefs.getString(_kRoutingMode) ?? 'bypass_lan',
@@ -5114,7 +5175,15 @@ class TunnelProvider extends ChangeNotifier {
         prefs.getStringList(_kSplitTunnelPackages) ?? <String>[];
 
     _selectedAutoIndex = prefs.getInt(_kSelectedIdx) ?? 0;
-    _selectedAutoRawUri = prefs.getString(_kSelectedAutoRawUri);
+    _selectedAutoRawUri = await _safeSecureRead(_kSelectedAutoRawUriSecure) ??
+        prefs.getString(_kSelectedAutoRawUri);
+    if (prefs.containsKey(_kSelectedAutoRawUri)) {
+      if (_selectedAutoRawUri != null && _selectedAutoRawUri!.isNotEmpty) {
+        await _safeSecureWrite(_kSelectedAutoRawUriSecure, _selectedAutoRawUri!);
+      }
+      await prefs.remove(_kSelectedAutoRawUri);
+    }
+
     _homeSelectionScope = AutoSelectionScopeExt.fromKey(
       prefs.getString(_kHomeSelectionScope) ??
           AutoSelectionScope.allCountries.key,
@@ -5132,14 +5201,20 @@ class TunnelProvider extends ChangeNotifier {
         ? KeyListType.blackList
         : KeyListType.whiteList;
 
-    final secureManualRaw = await _secureStorage.read(
-      key: _kManualProfilesSecure,
-    );
+    final secureManualRaw = await _safeSecureRead(_kManualProfilesSecure);
     _manualProfiles = _decodeManualProfiles(secureManualRaw);
 
-    // Restore manual profile selection.
+    // Restore manual profile selection (из зашифрованного хранилища).
     _useManualProfile = prefs.getBool(_kUseManualProfile) ?? false;
-    final savedManualUri = prefs.getString(_kSelectedManualUri);
+    final savedManualUri = await _safeSecureRead(_kSelectedManualUriSecure) ??
+        prefs.getString(_kSelectedManualUri);
+    if (prefs.containsKey(_kSelectedManualUri)) {
+      if (savedManualUri != null && savedManualUri.isNotEmpty) {
+        await _safeSecureWrite(_kSelectedManualUriSecure, savedManualUri);
+      }
+      await prefs.remove(_kSelectedManualUri);
+    }
+
     if (_useManualProfile &&
         savedManualUri != null &&
         savedManualUri.isNotEmpty) {
@@ -5175,7 +5250,7 @@ class TunnelProvider extends ChangeNotifier {
       await prefs.remove(_kManualProfiles);
     }
 
-    // Cached auto profiles (tiered TTL strategy).
+    // Cached auto profiles (tiered TTL strategy, хранится в приватном cache-файле).
     final cacheTime = prefs.getInt(_kCacheTime) ?? 0;
     final now = DateTime.now().millisecondsSinceEpoch;
     _autoProfilesCacheAgeMs = cacheTime > 0 ? (now - cacheTime) : -1;
@@ -5202,8 +5277,7 @@ class TunnelProvider extends ChangeNotifier {
     if (keySuccessRaw != null) {
       try {
         final decoded = jsonDecode(keySuccessRaw) as Map<String, dynamic>;
-        _keySuccessCounts =
-            decoded.map((k, v) => MapEntry(k, (v as num).toInt()));
+        _keySuccessCounts = _migrateHashedIntMap(decoded);
       } catch (_) {
         _keySuccessCounts = {};
       }
@@ -5213,8 +5287,7 @@ class TunnelProvider extends ChangeNotifier {
     if (keyFailureRaw != null) {
       try {
         final decoded = jsonDecode(keyFailureRaw) as Map<String, dynamic>;
-        _keyFailureCounts =
-            decoded.map((k, v) => MapEntry(k, (v as num).toInt()));
+        _keyFailureCounts = _migrateHashedIntMap(decoded);
       } catch (_) {
         _keyFailureCounts = {};
       }
@@ -5224,8 +5297,7 @@ class TunnelProvider extends ChangeNotifier {
     if (cooldownRaw != null) {
       try {
         final decoded = jsonDecode(cooldownRaw) as Map<String, dynamic>;
-        _keyCooldownUntilMs =
-            decoded.map((k, v) => MapEntry(k, (v as num).toInt()));
+        _keyCooldownUntilMs = _migrateHashedIntMap(decoded);
       } catch (_) {
         _keyCooldownUntilMs = {};
       }
@@ -5306,11 +5378,8 @@ class TunnelProvider extends ChangeNotifier {
     if (reputationRaw != null) {
       try {
         final decoded = jsonDecode(reputationRaw) as Map<String, dynamic>;
-        _keyReputationScores = decoded.map(
-          (k, v) => MapEntry(
-            k,
-            RelayReputation.clampScore((v as num).toInt()),
-          ),
+        _keyReputationScores = _migrateHashedIntMap(decoded).map(
+          (k, v) => MapEntry(k, RelayReputation.clampScore(v)),
         );
       } catch (_) {
         _keyReputationScores = {};
@@ -5322,8 +5391,7 @@ class TunnelProvider extends ChangeNotifier {
       try {
         final decoded =
             jsonDecode(reputationUpdatedRaw) as Map<String, dynamic>;
-        _keyReputationUpdatedAtSec =
-            decoded.map((k, v) => MapEntry(k, (v as num).toInt()));
+        _keyReputationUpdatedAtSec = _migrateHashedIntMap(decoded);
       } catch (_) {
         _keyReputationUpdatedAtSec = {};
       }
@@ -5334,8 +5402,7 @@ class TunnelProvider extends ChangeNotifier {
       try {
         final decoded =
             jsonDecode(consecutiveFailuresRaw) as Map<String, dynamic>;
-        _keyConsecutiveFailures =
-            decoded.map((k, v) => MapEntry(k, (v as num).toInt()));
+        _keyConsecutiveFailures = _migrateHashedIntMap(decoded);
       } catch (_) {
         _keyConsecutiveFailures = {};
       }
@@ -5343,8 +5410,11 @@ class TunnelProvider extends ChangeNotifier {
 
     final govFailedRaw = prefs.getStringList(_kGovFailedKeys);
     if (govFailedRaw != null) {
-      _govFailedKeys = Set.from(govFailedRaw);
+      _govFailedKeys =
+          govFailedRaw.map(_uriKey).where((k) => k.isNotEmpty).toSet();
     }
+
+    _pruneKeyMapsIfNeeded();
 
     // One-time migration from legacy success/failure counters.
     if (_keyReputationScores.isEmpty &&
@@ -5372,8 +5442,12 @@ class TunnelProvider extends ChangeNotifier {
       previousWhiteListCountryCode: _selectedWhiteListCountryCode,
     );
 
-    // Initialize custom key source service
-    _customKeySourceService = CustomKeySourceService(prefs);
+    // Инициализируем шифрованное хранилище пользовательских источников/подписок
+    _customKeySourceService = CustomKeySourceService(
+      prefs,
+      secureStorage: _secureStorage,
+    );
+    await _customKeySourceService!.init();
 
     _status = _status.copyWith(routingMode: _routingMode);
     notifyListeners();
@@ -5386,30 +5460,39 @@ class TunnelProvider extends ChangeNotifier {
       _kOfflineDeblockProfile,
       _offlineDeblockProfile.key,
     );
-    await prefs.setString(
-      _kOfflineDeblockCustomSettings,
+    // Чувствительные настройки WARP/Ingress храним только в SecureStorage.
+    await _safeSecureWrite(
+      _kOfflineDeblockCustomSettingsSecure,
       jsonEncode(_offlineDeblockCustomSettings.toJson()),
     );
-    await prefs.setString(
-      _kOfflineDeblockHybridSettings,
+    await prefs.remove(_kOfflineDeblockCustomSettings);
+
+    await _safeSecureWrite(
+      _kOfflineDeblockHybridSettingsSecure,
       jsonEncode(_offlineDeblockHybridSettings.toJson()),
     );
+    await prefs.remove(_kOfflineDeblockHybridSettings);
+
     if (_deblockerRuntimeBundle != null) {
-      await prefs.setString(
-        _kDeblockerRuntimeBundle,
+      await _safeSecureWrite(
+        _kDeblockerRuntimeBundleSecure,
         jsonEncode(_deblockerRuntimeBundle!.toJson()),
       );
     } else {
-      await prefs.remove(_kDeblockerRuntimeBundle);
+      await _safeSecureDelete(_kDeblockerRuntimeBundleSecure);
     }
+    await prefs.remove(_kDeblockerRuntimeBundle);
+
     if (_cachedIngressRuntimeBundle != null) {
-      await prefs.setString(
-        _kCachedIngressRuntimeBundle,
+      await _safeSecureWrite(
+        _kCachedIngressRuntimeBundleSecure,
         jsonEncode(_cachedIngressRuntimeBundle!.toJson()),
       );
     } else {
-      await prefs.remove(_kCachedIngressRuntimeBundle);
+      await _safeSecureDelete(_kCachedIngressRuntimeBundleSecure);
     }
+    await prefs.remove(_kCachedIngressRuntimeBundle);
+
     await prefs.setBool(
       _kStrictAllowlistModeEnabled,
       _strictAllowlistModeEnabled,
@@ -5437,10 +5520,12 @@ class TunnelProvider extends ChangeNotifier {
     await prefs.setStringList(_kSplitTunnelPackages, _splitTunnelPackages);
     await prefs.setInt(_kSelectedIdx, _selectedAutoIndex);
     if (_selectedAutoRawUri != null && _selectedAutoRawUri!.isNotEmpty) {
-      await prefs.setString(_kSelectedAutoRawUri, _selectedAutoRawUri!);
+      await _safeSecureWrite(_kSelectedAutoRawUriSecure, _selectedAutoRawUri!);
     } else {
-      await prefs.remove(_kSelectedAutoRawUri);
+      await _safeSecureDelete(_kSelectedAutoRawUriSecure);
     }
+    await prefs.remove(_kSelectedAutoRawUri);
+
     await prefs.setString(_kHomeSelectionScope, _homeSelectionScope.key);
     if (_selectedAllCountryCode != null &&
         _selectedAllCountryCode!.isNotEmpty) {
@@ -5465,12 +5550,17 @@ class TunnelProvider extends ChangeNotifier {
     );
     await prefs.setBool(_kUseManualProfile, _useManualProfile);
     if (_useManualProfile && _selectedManualProfile != null) {
-      await prefs.setString(
-          _kSelectedManualUri, _selectedManualProfile!.rawUri);
+      await _safeSecureWrite(
+        _kSelectedManualUriSecure,
+        _selectedManualProfile!.rawUri,
+      );
     } else {
-      await prefs.remove(_kSelectedManualUri);
+      await _safeSecureDelete(_kSelectedManualUriSecure);
     }
-    // Сохранить историю гео-успехов
+    await prefs.remove(_kSelectedManualUri);
+
+    _pruneKeyMapsIfNeeded();
+    // Сохранить историю гео-успехов и хешированную репутацию ключей
     await prefs.setString(_kSuccessCounts, jsonEncode(_successCounts));
     await prefs.setString(_kKeySuccessCounts, jsonEncode(_keySuccessCounts));
     await prefs.setString(_kKeyFailureCounts, jsonEncode(_keyFailureCounts));
@@ -5528,11 +5618,24 @@ class TunnelProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-
-
   String _normalizeLanguageCode(String? value) {
     final code = value?.trim().toLowerCase();
     return code == 'en' ? 'en' : 'ru';
+  }
+
+  Future<File?> _resolveAutoProfilesCacheFile() async {
+    final cacheDir = await _singbox.getCacheDir() ?? await _singbox.getAppDir();
+    if (cacheDir == null || cacheDir.isEmpty) return null;
+    return File('$cacheDir/$_kAutoProfilesCacheFileName');
+  }
+
+  Future<void> _deleteAutoProfilesCacheFile() async {
+    try {
+      final file = await _resolveAutoProfilesCacheFile();
+      if (file != null && file.existsSync()) {
+        file.deleteSync();
+      }
+    } catch (_) {}
   }
 
   Future<void> _cacheAutoProfiles() async {
@@ -5546,21 +5649,50 @@ class TunnelProvider extends ChangeNotifier {
         'listType': ap.listType == KeyListType.whiteList ? 'white' : 'black',
       };
     }).toList();
-    await _secureStorage.write(
-        key: _kAutoProfilesSecure, value: jsonEncode(list));
+    final encoded = jsonEncode(list);
+
+    // Публичный кэш авто-профилей храним в приватном файле cacheDir (а не в
+    // EncryptedSharedPreferences), чтобы избежать лимитов размера KeyStore/XML.
+    final cacheFile = await _resolveAutoProfilesCacheFile();
+    if (cacheFile != null) {
+      try {
+        final tmpFile = File('${cacheFile.path}.tmp');
+        await tmpFile.writeAsString(encoded, flush: true);
+        await tmpFile.rename(cacheFile.path);
+        await _safeSecureDelete(_kAutoProfilesSecure);
+      } catch (e) {
+        debugPrint('TunnelProvider: auto profiles file cache write failed: $e');
+      }
+    }
     await prefs.setInt(_kCacheTime, DateTime.now().millisecondsSinceEpoch);
     _autoProfilesCacheAgeMs = 0;
     await prefs.remove(_kAutoProfiles);
   }
 
   Future<void> _loadCachedAutoProfiles(SharedPreferences prefs) async {
-    final secureRaw = await _secureStorage.read(key: _kAutoProfilesSecure);
+    // 1. Читаем из приватного cache-файла
+    final cacheFile = await _resolveAutoProfilesCacheFile();
+    if (cacheFile != null && cacheFile.existsSync()) {
+      try {
+        final raw = await cacheFile.readAsString();
+        if (raw.trim().isNotEmpty) {
+          _autoProfiles = _decodeAutoProfiles(raw);
+          return;
+        }
+      } catch (e) {
+        debugPrint('TunnelProvider: auto profiles file cache read failed: $e');
+      }
+    }
+
+    // 2. Однократная миграция из legacy EncryptedSharedPreferences
+    final secureRaw = await _safeSecureRead(_kAutoProfilesSecure);
     if (secureRaw != null && secureRaw.trim().isNotEmpty) {
       _autoProfiles = _decodeAutoProfiles(secureRaw);
+      await _cacheAutoProfiles();
       return;
     }
 
-    // One-time migration from legacy unencrypted prefs.
+    // 3. Однократная миграция из legacy unencrypted prefs
     final legacyList = prefs.getStringList(_kAutoProfiles) ?? [];
     if (legacyList.isEmpty) {
       _autoProfiles = [];
@@ -5569,7 +5701,7 @@ class TunnelProvider extends ChangeNotifier {
 
     final legacyJson = '[${legacyList.join(',')}]';
     _autoProfiles = _decodeAutoProfiles(legacyJson);
-    await _secureStorage.write(key: _kAutoProfilesSecure, value: legacyJson);
+    await _cacheAutoProfiles();
     await prefs.remove(_kAutoProfiles);
   }
 
@@ -5617,9 +5749,9 @@ class TunnelProvider extends ChangeNotifier {
 
   Future<void> _persistManualProfilesSecure() async {
     final payload = _manualProfiles.map((p) => p.toJson()).toList();
-    await _secureStorage.write(
-      key: _kManualProfilesSecure,
-      value: jsonEncode(payload),
+    await _safeSecureWrite(
+      _kManualProfilesSecure,
+      jsonEncode(payload),
     );
   }
 
@@ -5688,11 +5820,15 @@ class TunnelProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _isDisposed = true;
+    _savePrefsDebounce?.cancel();
     _connectWatchdog?.cancel();
     _stopRuntimeHealthMonitor();
     _cancelNetworkChangeHealthCheck();
     _temporaryPauseTimer?.cancel();
     _statusSub?.cancel();
+    _deepLinkSub?.cancel();
+    _cloudflareWarpService.close();
     super.dispose();
   }
 
@@ -5748,14 +5884,14 @@ class TunnelProvider extends ChangeNotifier {
 
 
   Future<void> updateSmartRoutingDataset() async {
-    final String path = await const MethodChannel('hex_decensor/singbox').invokeMethod('getAppDir');
-    final appDir = Directory(path);
+    final path = await _singbox.getAppDir();
+    if (path == null || path.isEmpty) return;
     try {
-      await _smartRoutingService.updateRuleSet(appDir.path);
-      if (_status.state == TunnelState.connected && _connectionMode == AppConnectionMode.tunnel && _routingMode == RoutingMode.smart) {
-        // Restart tunnel to apply new rules
-        await toggleConnection(null);
-        await toggleConnection(null);
+      await _smartRoutingService.updateRuleSet(path);
+      if (_status.state == TunnelState.connected &&
+          _connectionMode == AppConnectionMode.tunnel &&
+          _routingMode == RoutingMode.smart) {
+        await _restartActiveTunnel();
       }
     } catch (e) {
       debugPrint('Failed to update smart routing dataset: $e');
@@ -5764,10 +5900,10 @@ class TunnelProvider extends ChangeNotifier {
 
   Future<String?> _getSmartRoutingDatasetPath() async {
     if (_routingMode != RoutingMode.smart) return null;
-    final String appDirPath = await const MethodChannel('hex_decensor/singbox').invokeMethod('getAppDir');
-    final appDir = Directory(appDirPath);
-    final path = '${appDir.path}/smart_routing_rules.json';
-    if (File(path).existsSync()) return path;
+    final appDirPath = await _singbox.getAppDir();
+    if (appDirPath == null || appDirPath.isEmpty) return null;
+    final path = _smartRoutingService.getRuleSetPath(appDirPath);
+    if (_smartRoutingService.hasRuleSet(appDirPath)) return path;
     return null;
   }
 }

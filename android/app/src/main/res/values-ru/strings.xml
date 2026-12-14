@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hex Tunnel</string>
+    <string name="vpn_notification_title">Hex Tunnel VPN</string>
+    <string name="vpn_notification_text">Туннель активен</string>
+    <string name="vpn_notification_starting">VPN запускается. Регион: %1$s</string>
+    <string name="vpn_notification_active">VPN активен. Регион: %1$s</string>
+    <string name="vpn_notification_deblock_starting">Запуск локального деблока… Регион: %1$s</string>
+    <string name="vpn_notification_deblock_active">Локальный деблок активен. Регион: %1$s</string>
+    <string name="vpn_notification_disconnect">Отключить</string>
+    <string name="vpn_notification_region_unknown">Не определён</string>
+    <string name="vpn_channel_name">Служба VPN</string>
+    <string name="vpn_channel_id">hex_decensor_vpn</string>
+    <string name="tile_label">Hex Tunnel</string>
+    <string name="tile_subtitle_on">VPN активен</string>
+    <string name="tile_subtitle_off">Нажмите для запуска</string>
+</resources>

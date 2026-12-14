@@ -5,14 +5,14 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ComponentName
-import android.content.pm.ApplicationInfo
-import android.content.pm.ServiceInfo
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.IBinder
@@ -20,25 +20,27 @@ import android.os.ParcelFileDescriptor
 import android.service.quicksettings.TileService
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import kotlinx.coroutines.*
-import java.net.Inet4Address
-import java.net.InetAddress
-import java.io.FileDescriptor
-import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * HexVpnService — Android VpnService that manages the sing-box TUN tunnel.
  *
- * Communication flow:
- *   Flutter  ──MethodChannel──▶  SingBoxBridge  ──Intent──▶  HexVpnService
- *   HexVpnService  ──Broadcast──▶  SingBoxBridge  ──EventChannel──▶  Flutter
- *
- * sing-box integration:
- *   The service establishes an Android TUN interface and passes the file
- *   descriptor to sing-box libbox via the PlatformInterface.openTun() callback.
- *   When libbox is unavailable, a fallback SOCKS5 proxy mode is used.
+ * Runs in the main application process for reliable in-process state sharing
+ * with SingBoxBridge and QuickToggleTileService. All start/stop/restart commands
+ * are serialized via [lifecycleMutex] so rapid reconnects or routing changes
+ * never race or drop commands.
  */
 class HexVpnService : VpnService() {
 
@@ -46,20 +48,20 @@ class HexVpnService : VpnService() {
         STOPPED,
         CONNECTING,
         CONNECTED,
-        STOPPING
+        STOPPING,
     }
 
     companion object {
         private const val TAG = "HexVpnService"
-        const val NOTIFICATION_ID   = 1001
-        const val CHANNEL_ID        = "hex_decensor_vpn"
-        const val ACTION_START      = "com.sota.hexdecensor.START_VPN"
-        const val ACTION_STOP       = "com.sota.hexdecensor.STOP_VPN"
-        const val EXTRA_CONFIG      = "config_json"
-        const val EXTRA_SESSION_ID  = "session_id"
-        const val EXTRA_SPLIT_MODE  = "split_mode"
+        const val NOTIFICATION_ID = 1001
+        const val CHANNEL_ID = "hex_decensor_vpn"
+        const val ACTION_START = "com.sota.hexdecensor.START_VPN"
+        const val ACTION_STOP = "com.sota.hexdecensor.STOP_VPN"
+        const val EXTRA_CONFIG = "config_json"
+        const val EXTRA_SESSION_ID = "session_id"
+        const val EXTRA_SPLIT_MODE = "split_mode"
         const val EXTRA_PACKAGE_LIST = "package_list"
-        const val EXTRA_DNS_SERVER  = "dns_server"
+        const val EXTRA_DNS_SERVER = "dns_server"
         const val EXTRA_DNS_HOSTNAME = "dns_hostname"
         const val EXTRA_NOTIFICATION_REGION = "notification_region"
         const val EXTRA_CONNECTION_MODE = "connection_mode"
@@ -80,169 +82,183 @@ class HexVpnService : VpnService() {
         const val QUICK_TOGGLE_NOTIFICATION_REGION = "notification_region"
 
         // Broadcast actions sent back to SingBoxBridge
-        const val BROADCAST_STATUS  = "com.sota.hexdecensor.STATUS"
-        const val EXTRA_STATUS      = "status"   // "connected" | "stopped" | "error"
-        const val EXTRA_ERROR       = "error"
-        const val EXTRA_ERROR_CODE  = "errorCode"
-        const val EXTRA_STAGE       = "stage"
+        const val BROADCAST_STATUS = "com.sota.hexdecensor.STATUS"
+        const val EXTRA_STATUS = "status" // "connecting" | "connected" | "stopped" | "error"
+        const val EXTRA_ERROR = "error"
+        const val EXTRA_ERROR_CODE = "errorCode"
+        const val EXTRA_STAGE = "stage"
         const val EXTRA_NETWORK_EVENT_ID = "networkEventId"
         const val EXTRA_NETWORK_INTERFACE = "networkInterface"
         const val EXTRA_NETWORK_TRANSPORT = "networkTransport"
 
-        // TUN interface parameters (same as sing-box defaults for Android)
-        private const val TUN_MTU         = 1400
-        private const val TUN_ADDR_V4     = "172.19.0.1"
-        private const val TUN_PREFIX_V4   = 30
-        private const val TUN_ADDR_V6     = "fdfe:dcba:9876::1"
-        private const val TUN_PREFIX_V6   = 126
+        // TUN interface parameters
+        private const val TUN_MTU = 1400
+        private const val TUN_ADDR_V4 = "172.19.0.1"
+        private const val TUN_PREFIX_V4 = 30
+        private const val TUN_ADDR_V6 = "fdfe:dcba:9876::1"
+        private const val TUN_PREFIX_V6 = 126
+        private const val DNS_RESOLVE_TIMEOUT_MS = 3_000L
     }
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val lifecycleMutex = Mutex()
     private var tunInterface: ParcelFileDescriptor? = null
     private var singBoxController: SingBoxController? = null
     private var tlsTricksProxy: TlsTricksSocksProxy? = null
-    private var startJob: Job? = null
+
     @Volatile
     private var connectionMode: String = "tunnel"
     @Volatile
     private var currentSessionId: String = ""
     @Volatile
-    private var notificationRegionLabel: String = "Не определен"
-    private val stateLock = Any()
+    private var notificationRegionLabel: String = ""
     @Volatile
     private var tunnelState: TunnelState = TunnelState.STOPPED
+
     private val networkEventCounter = AtomicLong(0L)
+    private val generationCounter = AtomicLong(0L)
 
     // ── Lifecycle ────────────────────────────────────────────────────────────
 
     override fun onCreate() {
         super.onCreate()
+        VpnRuntimeState.attachService(this)
+        notificationRegionLabel = getString(R.string.vpn_notification_region_unknown)
         createNotificationChannel()
     }
 
     override fun onBind(intent: Intent?): IBinder? = super.onBind(intent)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        return when (intent?.action) {
-            ACTION_START -> {
-                val sessionId = intent.getStringExtra(EXTRA_SESSION_ID) ?: "unknown"
-                val config = intent.getStringExtra(EXTRA_CONFIG) ?: ""
-                val splitMode = intent.getStringExtra(EXTRA_SPLIT_MODE) ?: "off"
-                val packageList = intent.getStringArrayListExtra(EXTRA_PACKAGE_LIST) ?: arrayListOf()
-                val dnsServer = intent.getStringExtra(EXTRA_DNS_SERVER)
-                val dnsHostname = intent.getStringExtra(EXTRA_DNS_HOSTNAME)
-                notificationRegionLabel =
-                    normalizeNotificationRegion(intent.getStringExtra(EXTRA_NOTIFICATION_REGION))
-                connectionMode = intent.getStringExtra(EXTRA_CONNECTION_MODE) ?: "tunnel"
-                currentSessionId = sessionId
-                val offlineDeblockSettings = intent.getStringExtra(EXTRA_OFFLINE_DEBLOCK_SETTINGS)
-                val offlineDeblockRuntimeBundle =
-                    intent.getStringExtra(EXTRA_OFFLINE_DEBLOCK_RUNTIME_BUNDLE)
+        if (intent == null) {
+            // System restarted the service without a start payload; ensure clean stopped state.
+            Log.w(TAG, "onStartCommand received null intent; stopping cleanly")
+            VpnRuntimeState.setActive(false)
+            broadcastStatus("stopped", null, stage = "system_restart")
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
-                if (config.isBlank()) {
+        return when (intent.action) {
+            ACTION_START -> {
+                val payload = VpnRuntimeState.takeStartPayload() ?: payloadFromIntent(intent)
+                notificationRegionLabel = normalizeNotificationRegion(payload.notificationRegion)
+                connectionMode = payload.connectionMode
+                currentSessionId = payload.sessionId
+
+                // Satisfy Android's startForegroundService() 5-second contract immediately.
+                startVpnForeground(initialNotificationText())
+
+                if (payload.configJson.isBlank()) {
+                    VpnRuntimeState.setActive(false)
                     broadcastStatus(
                         "error",
                         "Empty VPN config",
                         errorCode = "config_missing",
-                        stage = "start"
+                        stage = "start",
                     )
+                    stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return START_NOT_STICKY
                 }
 
-                synchronized(stateLock) {
-                    if (tunnelState == TunnelState.CONNECTING || tunnelState == TunnelState.CONNECTED) {
-                        Log.w(TAG, "Ignoring duplicate ACTION_START while state=$tunnelState")
-                        return START_STICKY
+                val gen = generationCounter.incrementAndGet()
+                serviceScope.launch {
+                    lifecycleMutex.withLock {
+                        // If a newer start/stop arrived while waiting for the lock, skip stale start.
+                        if (gen != generationCounter.get()) {
+                            return@withLock
+                        }
+                        if (tunnelState != TunnelState.STOPPED) {
+                            Log.i(TAG, "Restarting active tunnel for sessionId=${payload.sessionId}")
+                            teardownTunnelLocked()
+                        }
+                        tunnelState = TunnelState.CONNECTING
+                        VpnRuntimeState.setActive(true)
+                        startTunnelLocked(payload, gen)
                     }
-                    tunnelState = TunnelState.CONNECTING
                 }
-
-                startVpnForeground(initialNotificationText())
-                startJob?.cancel()
-                startJob = serviceScope.launch {
-                    Log.i(TAG, "start requested sessionId=$currentSessionId mode=$connectionMode")
-                    startTunnel(
-                        config,
-                        splitMode,
-                        packageList,
-                        dnsServer,
-                        dnsHostname,
-                        offlineDeblockSettings,
-                        offlineDeblockRuntimeBundle,
-                    )
-                }
-                START_STICKY
-            }
-            ACTION_STOP -> {
-                serviceScope.launch { stopTunnel() }
                 START_NOT_STICKY
             }
-            else -> START_NOT_STICKY
+
+            ACTION_STOP -> {
+                val gen = generationCounter.incrementAndGet()
+                serviceScope.launch {
+                    lifecycleMutex.withLock {
+                        stopTunnelLocked(stopService = (gen == generationCounter.get()))
+                    }
+                }
+                START_NOT_STICKY
+            }
+
+            else -> {
+                stopSelf()
+                START_NOT_STICKY
+            }
         }
     }
 
     override fun onRevoke() {
         super.onRevoke()
-        serviceScope.launch { stopTunnel() }
+        generationCounter.incrementAndGet()
+        serviceScope.launch {
+            lifecycleMutex.withLock {
+                stopTunnelLocked(stopService = true)
+            }
+        }
     }
 
     override fun onDestroy() {
-        startJob?.cancel()
-        // Best-effort synchronous cleanup before the coroutine scope is cancelled
-        try { singBoxController?.stop() } catch (_: Exception) {}
-        singBoxController = null
-        try { tlsTricksProxy?.stop() } catch (_: Exception) {}
-        tlsTricksProxy = null
-        try { tunInterface?.close() } catch (_: Exception) {}
-        tunInterface = null
+        VpnRuntimeState.attachService(null)
+        VpnRuntimeState.setActive(false)
+        teardownTunnelSync()
+        tunnelState = TunnelState.STOPPED
         super.onDestroy()
         serviceScope.cancel()
     }
 
-    // ── Tunnel management ────────────────────────────────────────────────────
+    private fun payloadFromIntent(intent: Intent): VpnStartPayload {
+        return VpnStartPayload(
+            sessionId = intent.getStringExtra(EXTRA_SESSION_ID) ?: "unknown",
+            configJson = intent.getStringExtra(EXTRA_CONFIG) ?: "",
+            splitMode = intent.getStringExtra(EXTRA_SPLIT_MODE) ?: "off",
+            packageNames = intent.getStringArrayListExtra(EXTRA_PACKAGE_LIST) ?: arrayListOf(),
+            privateDnsServer = intent.getStringExtra(EXTRA_DNS_SERVER),
+            privateDnsHostname = intent.getStringExtra(EXTRA_DNS_HOSTNAME),
+            notificationRegion = intent.getStringExtra(EXTRA_NOTIFICATION_REGION),
+            connectionMode = intent.getStringExtra(EXTRA_CONNECTION_MODE) ?: "tunnel",
+            offlineDeblockSettings = intent.getStringExtra(EXTRA_OFFLINE_DEBLOCK_SETTINGS),
+            offlineDeblockRuntimeBundle = intent.getStringExtra(EXTRA_OFFLINE_DEBLOCK_RUNTIME_BUNDLE),
+        )
+    }
 
-    private suspend fun startTunnel(
-        configJson: String,
-        splitMode: String,
-        packageList: List<String>,
-        dnsServer: String?,
-        dnsHostname: String?,
-        offlineDeblockSettingsRaw: String?,
-        offlineDeblockRuntimeBundleRaw: String?
-    ) {
+    // ── Tunnel management (always invoked under lifecycleMutex) ──────────────
+
+    private suspend fun startTunnelLocked(payload: VpnStartPayload, generation: Long) {
         val startMs = System.currentTimeMillis()
         try {
-            Log.i(TAG, "Starting tunnel")
-            Log.i(TAG, "sessionId=$currentSessionId stage=tun_establish")
+            Log.i(TAG, "Starting tunnel sessionId=$currentSessionId mode=$connectionMode")
             broadcastStatus("connecting", null, stage = "tun_establish")
 
             if (connectionMode == "offline_deblock") {
-                logOfflineDeblockRuntimeBundle(offlineDeblockRuntimeBundleRaw)
+                logOfflineDeblockRuntimeBundle(payload.offlineDeblockRuntimeBundle)
             }
 
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val underlyingNetworksBeforeVpn: Array<Network> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                cm.allNetworks.filter { network ->
-                    val caps = cm.getNetworkCapabilities(network)
-                    caps != null &&
-                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                }.toTypedArray()
-            } else {
-                emptyArray()
-            }
+            @Suppress("DEPRECATION")
+            val underlyingNetworksBeforeVpn: Array<Network> = cm.allNetworks.filter { network ->
+                val caps = cm.getNetworkCapabilities(network)
+                caps != null &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            }.toTypedArray()
 
-            // Advertise only public resolvers to Android's system resolver.
-            // The explicit marker in logs makes it easy to verify the device is
-            // running the freshly built service implementation.
             val vpnDnsServers = mutableListOf<String>()
-
             val preferredDns = resolvePreferredDns(
-                explicitDns = dnsServer,
-                privateDnsHostname = dnsHostname,
+                explicitDns = payload.privateDnsServer,
+                privateDnsHostname = payload.privateDnsHostname,
                 connectivityManager = cm,
-                underlyingNetworks = underlyingNetworksBeforeVpn
+                underlyingNetworks = underlyingNetworksBeforeVpn,
             )
             if (!preferredDns.isNullOrEmpty()) {
                 vpnDnsServers.add(preferredDns)
@@ -253,53 +269,43 @@ class HexVpnService : VpnService() {
                 }
             }
 
-            val isDebuggable =
-                (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+            val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
             if (isDebuggable) {
                 Log.i(
                     TAG,
-                    "VPN DNS mode=primary+fallback preferred=${preferredDns ?: "none"} servers=${vpnDnsServers.joinToString(",")}",
+                    "VPN DNS preferred=${preferredDns ?: "none"} servers=${vpnDnsServers.joinToString(",")}",
                 )
             }
 
-            val tunMtu = extractTunMtu(configJson)
+            val tunMtu = extractTunMtu(payload.configJson)
             Log.i(TAG, "Using Android TUN MTU=$tunMtu")
 
-            // Build TUN interface
             val builder = Builder()
                 .setSession(sessionName())
                 .setMtu(tunMtu)
                 .addAddress(TUN_ADDR_V4, TUN_PREFIX_V4)
-                .addRoute("0.0.0.0", 0)     // Route all IPv4
+                .addRoute("0.0.0.0", 0)
 
             try {
                 builder.addAddress(TUN_ADDR_V6, TUN_PREFIX_V6)
-                builder.addRoute("::", 0)   // Route all IPv6
+                builder.addRoute("::", 0)
             } catch (e: IllegalArgumentException) {
                 Log.w(TAG, "IPv6 address/route rejected by device, continuing with IPv4 only", e)
             }
 
             vpnDnsServers.forEach { dnsIp -> builder.addDnsServer(dnsIp) }
 
-
-            // Let system components bypass VPN when needed for connectivity checks.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                builder.allowBypass()
-            }
-
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                // Match common commercial VPN behavior: don't mark tunnel as metered
-                // unless explicitly required by the app/business logic.
                 builder.setMetered(false)
             }
 
-            val distinctPackages = packageList
+            val distinctPackages = payload.packageNames
                 .filter { it.isNotBlank() }
                 .distinct()
 
             for (pkg in distinctPackages) {
                 try {
-                    when (splitMode) {
+                    when (payload.splitMode) {
                         "only_selected" -> builder.addAllowedApplication(pkg)
                         "except_selected" -> builder.addDisallowedApplication(pkg)
                     }
@@ -314,47 +320,36 @@ class HexVpnService : VpnService() {
             Log.i(TAG, "Libbox core version: $coreVersion")
 
             try {
-                SingBoxController.validateConfig(this, configJson)
+                SingBoxController.validateConfig(this, payload.configJson)
             } catch (e: Exception) {
                 Log.e(TAG, "Config preflight failed before TUN establish", e)
-                broadcastStatus(
-                    "error",
-                    e.message ?: "Invalid sing-box config",
+                failAndStopLocked(
+                    error = e.message ?: "Invalid sing-box config",
                     errorCode = "config_invalid",
-                    stage = "config_preflight"
+                    stage = "config_preflight",
                 )
-                synchronized(stateLock) {
-                    tunnelState = TunnelState.STOPPED
-                }
-                stopSelf()
+                return
+            }
+
+            if (generation != generationCounter.get()) {
                 return
             }
 
             val tun = builder.establish()
-
             if (tun == null) {
-                broadcastStatus(
-                    "error",
-                    "Failed to establish TUN interface",
+                failAndStopLocked(
+                    error = "Failed to establish TUN interface",
                     errorCode = "tun_establish_failed",
-                    stage = "tun_establish"
+                    stage = "tun_establish",
                 )
-                synchronized(stateLock) {
-                    tunnelState = TunnelState.STOPPED
-                }
-                stopSelf()
                 return
             }
 
             tunInterface = tun
-            Log.i(TAG, "TUN fd = ${tun.fd}")
-            val tunMs = System.currentTimeMillis() - startMs
-            Log.i(TAG, "TUN establish took ${tunMs}ms")
+            Log.i(TAG, "TUN established fd=${tun.fd} in ${System.currentTimeMillis() - startMs}ms")
 
-            // Hint Android which physical network underlies this VPN.
-            // Some OEM stacks behave better with Private DNS/validation when set.
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && underlyingNetworksBeforeVpn.isNotEmpty()) {
+                if (underlyingNetworksBeforeVpn.isNotEmpty()) {
                     setUnderlyingNetworks(underlyingNetworksBeforeVpn)
                 }
             } catch (e: Exception) {
@@ -363,60 +358,89 @@ class HexVpnService : VpnService() {
 
             broadcastStatus("connecting", null, stage = "libbox_start")
 
-            var runtimeConfig = configJson
+            var runtimeConfig = payload.configJson
             if (connectionMode == "offline_deblock") {
-                val tlsOptions = TlsTricksOptions.fromSettingsJson(offlineDeblockSettingsRaw)
+                val tlsOptions = TlsTricksOptions.fromSettingsJson(payload.offlineDeblockSettings)
                 if (tlsOptions.enabled) {
-                    try {
-                        tlsTricksProxy?.stop()
-                    } catch (_: Exception) {
-                    }
+                    try { tlsTricksProxy?.stop() } catch (_: Exception) {}
                     val proxy = TlsTricksSocksProxy(this, tlsOptions)
                     val proxyPort = proxy.start()
                     tlsTricksProxy = proxy
-                    runtimeConfig = patchConfigForTlsTricks(runtimeConfig, proxyPort)
-                    Log.i(TAG, "TLS tricks proxy enabled on localhost:$proxyPort")
+                    runtimeConfig = patchConfigForTlsTricks(
+                        originalConfig = runtimeConfig,
+                        localPort = proxyPort,
+                        username = proxy.authUsername,
+                        password = proxy.authPassword,
+                    )
+                    Log.i(TAG, "Authenticated TLS tricks proxy enabled on 127.0.0.1:$proxyPort")
                 }
             }
 
-            // Start sing-box with the TUN file descriptor
             singBoxController = SingBoxController(this, runtimeConfig, tun.fd) { ifName, transport ->
                 handleUnderlyingNetworkChanged(ifName, transport)
             }
             singBoxController?.start()
-            val totalMs = System.currentTimeMillis() - startMs
-            Log.i(TAG, "Tunnel connected in ${totalMs}ms")
 
+            Log.i(TAG, "Tunnel connected in ${System.currentTimeMillis() - startMs}ms")
+            tunnelState = TunnelState.CONNECTED
+            VpnRuntimeState.setActive(true)
             updateNotification(connectedNotificationText())
             broadcastStatus("connected", null, stage = "connected")
-            synchronized(stateLock) {
-                tunnelState = TunnelState.CONNECTED
-            }
-
         } catch (e: Exception) {
             Log.e(TAG, "startTunnel failed sessionId=$currentSessionId", e)
-            // Clean up resources that may have been partially established before the failure
-            try { singBoxController?.stop() } catch (_: Exception) {}
-            singBoxController = null
-            try { tlsTricksProxy?.stop() } catch (_: Exception) {}
-            tlsTricksProxy = null
-            try { tunInterface?.close() } catch (_: Exception) {}
-            tunInterface = null
+            teardownTunnelLocked()
             val errorCode = when {
                 e.message?.contains("permission", ignoreCase = true) == true -> "vpn_permission_denied"
                 e.message?.contains("tun", ignoreCase = true) == true -> "tun_establish_failed"
                 e.message?.contains("config", ignoreCase = true) == true -> "config_invalid"
                 else -> "libbox_start_failed"
             }
-            broadcastStatus(
-                "error",
-                e.message ?: "Unknown error",
+            failAndStopLocked(
+                error = e.message ?: "Unknown error",
                 errorCode = errorCode,
-                stage = "start_failed"
+                stage = "start_failed",
             )
-            synchronized(stateLock) {
-                tunnelState = TunnelState.STOPPED
+        }
+    }
+
+    private fun failAndStopLocked(error: String, errorCode: String, stage: String) {
+        tunnelState = TunnelState.STOPPED
+        VpnRuntimeState.setActive(false)
+        broadcastStatus("error", error, errorCode = errorCode, stage = stage)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun teardownTunnelLocked() {
+        teardownTunnelSync()
+        tunnelState = TunnelState.STOPPED
+    }
+
+    private fun teardownTunnelSync() {
+        try { singBoxController?.stop() } catch (e: Exception) { Log.w(TAG, "Error stopping libbox", e) }
+        singBoxController = null
+        try { tlsTricksProxy?.stop() } catch (e: Exception) { Log.w(TAG, "Error stopping TLS tricks proxy", e) }
+        tlsTricksProxy = null
+        try { tunInterface?.close() } catch (e: Exception) { Log.w(TAG, "Error closing TUN", e) }
+        tunInterface = null
+    }
+
+    private fun stopTunnelLocked(stopService: Boolean) {
+        if (tunnelState == TunnelState.STOPPED && !VpnRuntimeState.isActive) {
+            if (stopService) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
+            return
+        }
+        tunnelState = TunnelState.STOPPING
+        Log.i(TAG, "Stopping tunnel sessionId=$currentSessionId")
+        teardownTunnelSync()
+        tunnelState = TunnelState.STOPPED
+        VpnRuntimeState.setActive(false)
+        broadcastStatus("stopped", null, stage = "stopped")
+        if (stopService) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
     }
@@ -450,11 +474,11 @@ class HexVpnService : VpnService() {
         }
     }
 
-    private fun resolvePreferredDns(
+    private suspend fun resolvePreferredDns(
         explicitDns: String?,
         privateDnsHostname: String?,
         connectivityManager: ConnectivityManager,
-        underlyingNetworks: Array<Network>
+        underlyingNetworks: Array<Network>,
     ): String? {
         val explicit = explicitDns?.trim().orEmpty()
         if (isIpv4Literal(explicit)) {
@@ -463,32 +487,33 @@ class HexVpnService : VpnService() {
 
         val hostname = privateDnsHostname?.trim().orEmpty()
         if (hostname.isNotEmpty()) {
-            try {
-                val resolved = InetAddress.getAllByName(hostname)
-                    .firstOrNull { it is Inet4Address }
-                    ?.hostAddress
-                    ?.trim()
-                if (isIpv4Literal(resolved)) {
-                    return resolved
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to resolve private DNS hostname: $hostname", e)
-            }
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            for (network in underlyingNetworks) {
+            val resolved = withTimeoutOrNull(DNS_RESOLVE_TIMEOUT_MS) {
                 try {
-                    val linkProps = connectivityManager.getLinkProperties(network) ?: continue
-                    val candidate = linkProps.dnsServers
+                    InetAddress.getAllByName(hostname)
                         .firstOrNull { it is Inet4Address }
                         ?.hostAddress
                         ?.trim()
-                    if (isIpv4Literal(candidate)) {
-                        return candidate
-                    }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to resolve private DNS hostname: $hostname", e)
+                    null
                 }
+            }
+            if (isIpv4Literal(resolved)) {
+                return resolved
+            }
+        }
+
+        for (network in underlyingNetworks) {
+            try {
+                val linkProps = connectivityManager.getLinkProperties(network) ?: continue
+                val candidate = linkProps.dnsServers
+                    .firstOrNull { it is Inet4Address }
+                    ?.hostAddress
+                    ?.trim()
+                if (isIpv4Literal(candidate)) {
+                    return candidate
+                }
+            } catch (_: Exception) {
             }
         }
 
@@ -506,55 +531,31 @@ class HexVpnService : VpnService() {
         }
     }
 
-    private suspend fun stopTunnel() {
-        synchronized(stateLock) {
-            if (tunnelState == TunnelState.STOPPED || tunnelState == TunnelState.STOPPING) {
-                return
-            }
-            tunnelState = TunnelState.STOPPING
-        }
-
-        Log.i(TAG, "Stopping tunnel sessionId=$currentSessionId")
-        try {
-            singBoxController?.stop()
-            singBoxController = null
-            tlsTricksProxy?.stop()
-            tlsTricksProxy = null
-            tunInterface?.close()
-            tunInterface = null
-        } catch (e: Exception) {
-            Log.w(TAG, "Error during tunnel stop", e)
-        } finally {
-            synchronized(stateLock) {
-                tunnelState = TunnelState.STOPPED
-            }
-        }
-        broadcastStatus("stopped", null, stage = "stopped")
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-    }
-
-    private fun patchConfigForTlsTricks(originalConfig: String, localPort: Int): String {
+    private fun patchConfigForTlsTricks(
+        originalConfig: String,
+        localPort: Int,
+        username: String,
+        password: String,
+    ): String {
         return try {
             val root = JSONObject(originalConfig)
             val outbounds = root.optJSONArray("outbounds") ?: JSONArray().also {
                 root.put("outbounds", it)
             }
-
             val route = root.optJSONObject("route") ?: JSONObject().also {
                 root.put("route", it)
             }
-            val previousFinal = route.optString("final", "direct")
 
+            // Connect directly to the local authenticated SOCKS5 listener on 127.0.0.1.
+            // TlsTricksSocksProxy itself protects its upstream sockets.
             val tlsProxyOutbound = JSONObject().apply {
                 put("type", "socks")
                 put("tag", "tls_tricks_proxy")
                 put("server", "127.0.0.1")
                 put("server_port", localPort)
                 put("version", "5")
-                if (previousFinal.isNotBlank() && previousFinal != "tls_tricks_proxy") {
-                    put("detour", previousFinal)
-                }
+                put("username", username)
+                put("password", password)
             }
 
             var replaced = false
@@ -604,17 +605,31 @@ class HexVpnService : VpnService() {
 
     private fun buildNotification(text: String): Notification {
         val stopIntent = PendingIntent.getService(
-            this, 0,
+            this,
+            0,
             Intent(this, HexVpnService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val openIntent = PendingIntent.getActivity(
+            this,
+            1,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(notificationTitle())
             .setContentText(text)
+            .setContentIntent(openIntent)
             .setSmallIcon(R.drawable.ic_stat_hex_vpn)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
-            .addAction(android.R.drawable.ic_media_pause, "Отключить", stopIntent)
+            .addAction(
+                android.R.drawable.ic_media_pause,
+                getString(R.string.vpn_notification_disconnect),
+                stopIntent,
+            )
             .build()
     }
 
@@ -629,7 +644,7 @@ class HexVpnService : VpnService() {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
             )
         } else {
             startForeground(NOTIFICATION_ID, notification)
@@ -640,48 +655,45 @@ class HexVpnService : VpnService() {
         val channel = NotificationChannel(
             CHANNEL_ID,
             getString(R.string.vpn_channel_name),
-            NotificationManager.IMPORTANCE_LOW
-        ).apply { description = "Hex Tunnel VPN tunnel status" }
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply { description = "Hex Tunnel VPN status" }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(channel)
     }
 
     private fun sessionName(): String {
         return if (connectionMode == "offline_deblock") {
-            "Hex Offline Deblock"
+            "Hex Tunnel Deblocker"
         } else {
             "Hex Tunnel"
         }
     }
 
-    private fun notificationTitle(): String {
-        return getString(R.string.app_name)
-    }
+    private fun notificationTitle(): String = getString(R.string.app_name)
 
     private fun initialNotificationText(): String {
-        val region = notificationRegionLabel
         return if (connectionMode == "offline_deblock") {
-            "Запуск локального деблока… Регион: $region"
+            getString(R.string.vpn_notification_deblock_starting, notificationRegionLabel)
         } else {
-            "VPN запускается. Регион: $region"
+            getString(R.string.vpn_notification_starting, notificationRegionLabel)
         }
     }
 
     private fun connectedNotificationText(): String {
-        val region = notificationRegionLabel
         return if (connectionMode == "offline_deblock") {
-            "Локальный деблок активен. Регион: $region"
+            getString(R.string.vpn_notification_deblock_active, notificationRegionLabel)
         } else {
-            "VPN активен. Регион: $region"
+            getString(R.string.vpn_notification_active, notificationRegionLabel)
         }
     }
 
     private fun normalizeNotificationRegion(raw: String?): String {
         val value = raw?.trim().orEmpty()
-        if (value.isEmpty()) {
-            return "Не определен"
+        return if (value.isEmpty()) {
+            getString(R.string.vpn_notification_region_unknown)
+        } else {
+            value
         }
-        return value
     }
 
     private fun extractTunMtu(configJson: String): Int {
@@ -690,9 +702,7 @@ class HexVpnService : VpnService() {
             val inbounds = root.optJSONArray("inbounds") ?: return TUN_MTU
             for (index in 0 until inbounds.length()) {
                 val inbound = inbounds.optJSONObject(index) ?: continue
-                if (inbound.optString("type") != "tun") {
-                    continue
-                }
+                if (inbound.optString("type") != "tun") continue
                 val mtu = inbound.optInt("mtu", TUN_MTU)
                 return mtu.coerceIn(1200, 1500)
             }
@@ -703,7 +713,7 @@ class HexVpnService : VpnService() {
         }
     }
 
-    // ── Broadcast helper ─────────────────────────────────────────────────────
+    // ── Broadcast & state helper ─────────────────────────────────────────────
 
     private fun broadcastStatus(
         status: String,
@@ -714,11 +724,22 @@ class HexVpnService : VpnService() {
         networkInterface: String? = null,
         networkTransport: String? = null,
     ) {
-        PrefsHelper.getEncryptedPrefs(this, QUICK_TOGGLE_PREFS)
-            .edit()
-            .putString(QUICK_TOGGLE_LAST_STATUS, status)
-            .putString(QUICK_TOGGLE_LAST_REGION, notificationRegionLabel)
-            .apply()
+        VpnRuntimeState.updateSnapshot { prev ->
+            prev.copy(
+                status = status,
+                sessionId = currentSessionId,
+                mode = connectionMode,
+                region = notificationRegionLabel,
+                error = error ?: "",
+                errorCode = errorCode ?: "",
+                stage = stage ?: "",
+                server = if (status == "stopped" || status == "error") "" else prev.server,
+                protocol = if (status == "stopped" || status == "error") "" else prev.protocol,
+                networkEventId = if (status == "stopped" || status == "error") 0L else (networkEventId ?: prev.networkEventId),
+                networkInterface = if (status == "stopped" || status == "error") "" else (networkInterface ?: prev.networkInterface),
+                networkTransport = if (status == "stopped" || status == "error") "" else (networkTransport ?: prev.networkTransport),
+            )
+        }
 
         val intent = Intent(BROADCAST_STATUS).apply {
             putExtra(EXTRA_STATUS, status)
@@ -726,15 +747,9 @@ class HexVpnService : VpnService() {
             if (error != null) putExtra(EXTRA_ERROR, error)
             if (errorCode != null) putExtra(EXTRA_ERROR_CODE, errorCode)
             if (stage != null) putExtra(EXTRA_STAGE, stage)
-            if (networkEventId != null) {
-                putExtra(EXTRA_NETWORK_EVENT_ID, networkEventId)
-            }
-            if (networkInterface != null) {
-                putExtra(EXTRA_NETWORK_INTERFACE, networkInterface)
-            }
-            if (networkTransport != null) {
-                putExtra(EXTRA_NETWORK_TRANSPORT, networkTransport)
-            }
+            if (networkEventId != null) putExtra(EXTRA_NETWORK_EVENT_ID, networkEventId)
+            if (networkInterface != null) putExtra(EXTRA_NETWORK_INTERFACE, networkInterface)
+            if (networkTransport != null) putExtra(EXTRA_NETWORK_TRANSPORT, networkTransport)
             setPackage(packageName)
         }
         sendBroadcast(intent)

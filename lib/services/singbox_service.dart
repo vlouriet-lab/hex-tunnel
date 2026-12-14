@@ -60,11 +60,58 @@ class ConnectivityProbeResult {
 class SingBoxService {
   static const Duration _startTimeout = Duration(seconds: 20);
   static const Duration _statusTimeout = Duration(seconds: 3);
+  static const Duration _latencyTimeout = Duration(seconds: 8);
+  static const Duration _privateDnsLookupTimeout = Duration(seconds: 3);
   static const Duration _healthCheckTimeout = Duration(seconds: 5);
   static int _sessionCounter = 0;
 
   static const _methodChannel = MethodChannel('hex_decensor/singbox');
   static const _statusChannel = EventChannel('hex_decensor/status');
+  static const _deepLinkChannel = EventChannel('hex_decensor/deeplinks');
+
+  // ── Стрим входящих deep links (happ://, hextunnel://, sub://, ssconf://) ──
+
+  Stream<String> get deepLinkStream {
+    return _deepLinkChannel
+        .receiveBroadcastStream()
+        .where((event) => event is String && event.trim().isNotEmpty)
+        .cast<String>();
+  }
+
+  Future<String?> getInitialDeepLink() async {
+    try {
+      final link = await _methodChannel
+          .invokeMethod<String>('getInitialDeepLink')
+          .timeout(_statusTimeout);
+      if (link == null || link.trim().isEmpty) return null;
+      return link.trim();
+    } catch (e, st) {
+      debugPrint('SingBoxService.getInitialDeepLink error: $e\n$st');
+      return null;
+    }
+  }
+
+  Future<String?> getAppDir() async {
+    try {
+      return await _methodChannel
+          .invokeMethod<String>('getAppDir')
+          .timeout(_statusTimeout);
+    } catch (e, st) {
+      debugPrint('SingBoxService.getAppDir error: $e\n$st');
+      return null;
+    }
+  }
+
+  Future<String?> getCacheDir() async {
+    try {
+      return await _methodChannel
+          .invokeMethod<String>('getCacheDir')
+          .timeout(_statusTimeout);
+    } catch (e, st) {
+      debugPrint('SingBoxService.getCacheDir error: $e\n$st');
+      return null;
+    }
+  }
 
   // ── Стрим статусов ────────────────────────────────────────────────────────
 
@@ -286,7 +333,7 @@ class SingBoxService {
       final result = await _methodChannel.invokeMethod<int>(
         'testLatency',
         {'server': server, 'port': port},
-      );
+      ).timeout(_latencyTimeout);
       return result ?? -1;
     } catch (e, st) {
       debugPrint('SingBoxService.testLatency error: $e\n$st');
@@ -445,7 +492,7 @@ class SingBoxService {
       final request =
           await client.getUrl(Uri.parse(url)).timeout(_healthCheckTimeout);
       request.followRedirects = false;
-      request.headers.set(HttpHeaders.userAgentHeader, 'HexTunnel/1.0');
+      request.headers.set(HttpHeaders.userAgentHeader, 'HexTunnel/2.1.0');
       final response = await request.close().timeout(_healthCheckTimeout);
       await response.drain<void>();
       return response.statusCode >= 200 && response.statusCode < 400;
@@ -518,7 +565,8 @@ class SingBoxService {
   Future<List<String>> resolvePrivateDnsAddresses(String? hostname) async {
     if (hostname == null || hostname.trim().isEmpty) return const [];
     try {
-      final addresses = await InternetAddress.lookup(hostname.trim());
+      final addresses = await InternetAddress.lookup(hostname.trim())
+          .timeout(_privateDnsLookupTimeout);
       return addresses
           .map((address) => address.address)
           .where((ip) => ip.isNotEmpty)

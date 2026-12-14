@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:provider/provider.dart';
 import '../l10n/app_strings.dart';
@@ -157,7 +158,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       body: Consumer<TunnelProvider>(
         builder: (context, provider, _) {
           return ListView(
-            padding: const EdgeInsets.symmetric(vertical: 8),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
             children: [
               _SettingsNavTile(
                 icon: Icons.route_rounded,
@@ -191,9 +192,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               _SettingsNavTile(
                 icon: Icons.vpn_key_rounded,
-                title: _t(context, 'Ключи', 'Keys'),
-                subtitle: _t(context, 'Тип, источники, автообновление',
-                    'Type, sources, auto-update'),
+                title: _t(context, 'Ключи и подписки', 'Keys & Subscriptions'),
+                subtitle: _t(
+                  context,
+                  'Подписки Happ, списки, автообновление, сброс',
+                  'Happ subscriptions, lists, auto-update, reset',
+                ),
                 onTap: () => Navigator.push(
                   context,
                   MaterialPageRoute(
@@ -234,8 +238,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               _SettingsNavTile(
                 icon: Icons.info_outline_rounded,
                 title: _t(context, 'Приложение', 'App'),
-                subtitle: _t(
-                    context, 'Язык, версия, сброс', 'Language, version, reset'),
+                subtitle: _t(context, 'Язык, версия', 'Language, version'),
                 onTap: () => Navigator.push(
                   context,
                   MaterialPageRoute(
@@ -269,36 +272,71 @@ class _SettingsNavTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ListTile(
-      leading: Container(
-        width: 36,
-        height: 36,
-        decoration: BoxDecoration(
-          color: AppTheme.primary.withValues(alpha: 0.12),
-          borderRadius: BorderRadius.circular(10),
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Material(
+        color: AppTheme.surface.withValues(alpha: 0.92),
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        child: InkWell(
+          onTap: () {
+            HapticFeedback.selectionClick();
+            onTap();
+          },
+          borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+              border: Border.all(color: AppTheme.border),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: AppTheme.primary.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                    border: Border.all(
+                      color: AppTheme.primary.withValues(alpha: 0.25),
+                    ),
+                  ),
+                  child: Icon(icon, color: AppTheme.primaryLight, size: 20),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: const TextStyle(
+                          color: AppTheme.textPrimary,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        style: const TextStyle(
+                          color: AppTheme.textSecondary,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Icon(
+                  Icons.chevron_right_rounded,
+                  color: AppTheme.textSecondary,
+                  size: 20,
+                ),
+              ],
+            ),
+          ),
         ),
-        child: Icon(icon, color: AppTheme.primary, size: 20),
       ),
-      title: Text(
-        title,
-        style: const TextStyle(
-          color: Colors.white,
-          fontWeight: FontWeight.w500,
-        ),
-      ),
-      subtitle: Text(
-        subtitle,
-        style: const TextStyle(
-          color: AppTheme.textSecondary,
-          fontSize: 12,
-        ),
-      ),
-      trailing: const Icon(
-        Icons.chevron_right_rounded,
-        color: AppTheme.textSecondary,
-      ),
-      onTap: onTap,
-      enableFeedback: false,
     );
   }
 }
@@ -310,7 +348,7 @@ class _ConnectionSubScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     return Scaffold(
-      backgroundColor: Colors.transparent,
+      backgroundColor: AppTheme.background,
       appBar: AppBar(
         title: Text(_t(context, 'Подключение', 'Connection')),
         backgroundColor: AppTheme.surface,
@@ -345,13 +383,17 @@ class _ConnectionSubScreen extends StatelessWidget {
                     context: context,
                   ),
                   onResume: () => provider.resumeConnectionAfterPause(context),
-                  onManageApps: () {
+                  onManageApps: () async {
+                    await provider.loadInstalledApps();
+                    if (!context.mounted) return;
                     showModalBottomSheet<void>(
                       context: context,
                       isScrollControlled: true,
                       backgroundColor: AppTheme.surface,
                       shape: const RoundedRectangleBorder(
-                        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+                        borderRadius: BorderRadius.vertical(
+                          top: Radius.circular(24),
+                        ),
                       ),
                       builder: (_) => const CompatibilityAppsSheet(),
                     );
@@ -372,7 +414,7 @@ class _DeblockSubScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Colors.transparent,
+      backgroundColor: AppTheme.background,
       appBar: AppBar(
         title: Text(_t(context, 'Деблокер', 'Deblocker')),
         backgroundColor: AppTheme.surface,
@@ -381,6 +423,9 @@ class _DeblockSubScreen extends StatelessWidget {
       ),
       body: Consumer<TunnelProvider>(
         builder: (context, provider, _) {
+          final showControlPlaneCards =
+              provider.hasConfiguredIngressControlPlane ||
+                  provider.hasValidCachedIngressBundle;
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
@@ -389,8 +434,7 @@ class _DeblockSubScreen extends StatelessWidget {
                 current: provider.offlineDeblockProfile,
                 onChanged: provider.setOfflineDeblockProfile,
               ),
-              if (provider.cachedIngressRuntimeBundle != null ||
-                  provider.allowlistedIngressFeatureEnabled) ...[
+              if (showControlPlaneCards) ...[
                 const SizedBox(height: 8),
                 _StrictAllowlistCard(provider: provider),
                 const SizedBox(height: 8),
@@ -492,9 +536,9 @@ class _KeysSubScreenState extends State<_KeysSubScreen> {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     return Scaffold(
-      backgroundColor: Colors.transparent,
+      backgroundColor: AppTheme.background,
       appBar: AppBar(
-        title: Text(_t(context, 'Ключи', 'Keys')),
+        title: Text(_t(context, 'Ключи и подписки', 'Keys & Subscriptions')),
         backgroundColor: AppTheme.surface,
         foregroundColor: Colors.white,
         elevation: 0,
@@ -578,7 +622,7 @@ class _SplitTunnelingSubScreenState extends State<_SplitTunnelingSubScreen> {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     return Scaffold(
-      backgroundColor: Colors.transparent,
+      backgroundColor: AppTheme.background,
       appBar: AppBar(
         title:
             Text(_t(context, 'Разделённое туннелирование', 'Split tunneling')),
@@ -617,7 +661,7 @@ class _ToolsSubScreen extends StatefulWidget {
 
 class _ToolsSubScreenState extends State<_ToolsSubScreen> {
   final _analysisController = TextEditingController();
-  bool _analysisWithNetworkChecks = true;
+  bool _analysisWithNetworkChecks = false;
   bool _analysisInProgress = false;
   String _analysisErrorText = '';
   KeyAnalysisResult? _analysisResult;
@@ -675,7 +719,7 @@ class _ToolsSubScreenState extends State<_ToolsSubScreen> {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     return Scaffold(
-      backgroundColor: Colors.transparent,
+      backgroundColor: AppTheme.background,
       appBar: AppBar(
         title: Text(_t(context, 'Инструменты', 'Tools')),
         backgroundColor: AppTheme.surface,
@@ -743,7 +787,7 @@ class _AppSubScreenState extends State<_AppSubScreen> {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     return Scaffold(
-      backgroundColor: Colors.transparent,
+      backgroundColor: AppTheme.background,
       appBar: AppBar(
         title: Text(_t(context, 'Приложение', 'App')),
         backgroundColor: AppTheme.surface,
@@ -1203,7 +1247,7 @@ class _OfflineDeblockCustomCard extends StatelessWidget {
                 ),
               ),
               DropdownButton<int>(
-                value: settings.tlsFragmentSize,
+                value: settings.tlsFragmentSize.clamp(10, 30),
                 dropdownColor: AppTheme.surface,
                 style: const TextStyle(color: AppTheme.textPrimary),
                 underline: const SizedBox.shrink(),
@@ -1234,7 +1278,7 @@ class _OfflineDeblockCustomCard extends StatelessWidget {
                 ),
               ),
               DropdownButton<int>(
-                value: settings.tlsFragmentSleepMs,
+                value: settings.tlsFragmentSleepMs.clamp(2, 8),
                 dropdownColor: AppTheme.surface,
                 style: const TextStyle(color: AppTheme.textPrimary),
                 underline: const SizedBox.shrink(),
@@ -1278,22 +1322,34 @@ class _OfflineDeblockCustomCard extends StatelessWidget {
                   ),
                 ),
               ),
-              DropdownButton<int>(
-                value: settings.tlsPaddingSize,
-                dropdownColor: AppTheme.surface,
-                style: const TextStyle(color: AppTheme.textPrimary),
-                underline: const SizedBox.shrink(),
-                items: const [64, 128, 256, 512, 768, 1024, 1500]
-                    .map(
-                      (value) => DropdownMenuItem<int>(
-                        value: value,
-                        child: Text('$value'),
-                      ),
-                    )
-                    .toList(growable: false),
-                onChanged: (value) {
-                  if (value == null) return;
-                  onChanged(settings.copyWith(tlsPaddingSize: value));
+              Builder(
+                builder: (_) {
+                  const options = [64, 128, 256, 384, 512, 768, 1024, 1500];
+                  final safeValue = options.contains(settings.tlsPaddingSize)
+                      ? settings.tlsPaddingSize
+                      : options.reduce((a, b) =>
+                          (a - settings.tlsPaddingSize).abs() <=
+                                  (b - settings.tlsPaddingSize).abs()
+                              ? a
+                              : b);
+                  return DropdownButton<int>(
+                    value: safeValue,
+                    dropdownColor: AppTheme.surface,
+                    style: const TextStyle(color: AppTheme.textPrimary),
+                    underline: const SizedBox.shrink(),
+                    items: options
+                        .map(
+                          (value) => DropdownMenuItem<int>(
+                            value: value,
+                            child: Text('$value'),
+                          ),
+                        )
+                        .toList(growable: false),
+                    onChanged: (value) {
+                      if (value == null) return;
+                      onChanged(settings.copyWith(tlsPaddingSize: value));
+                    },
+                  );
                 },
               ),
             ],
@@ -1310,22 +1366,33 @@ class _OfflineDeblockCustomCard extends StatelessWidget {
                   ),
                 ),
               ),
-              DropdownButton<int>(
-                value: settings.mtu,
-                dropdownColor: AppTheme.surface,
-                style: const TextStyle(color: AppTheme.textPrimary),
-                underline: const SizedBox.shrink(),
-                items: const [1200, 1280, 1360, 1400, 1500]
-                    .map(
-                      (value) => DropdownMenuItem<int>(
-                        value: value,
-                        child: Text('$value'),
-                      ),
-                    )
-                    .toList(growable: false),
-                onChanged: (value) {
-                  if (value == null) return;
-                  onChanged(settings.copyWith(mtu: value));
+              Builder(
+                builder: (_) {
+                  const options = [1200, 1280, 1360, 1400, 1500];
+                  final safeMtu = options.contains(settings.mtu)
+                      ? settings.mtu
+                      : options.reduce((a, b) =>
+                          (a - settings.mtu).abs() <= (b - settings.mtu).abs()
+                              ? a
+                              : b);
+                  return DropdownButton<int>(
+                    value: safeMtu,
+                    dropdownColor: AppTheme.surface,
+                    style: const TextStyle(color: AppTheme.textPrimary),
+                    underline: const SizedBox.shrink(),
+                    items: options
+                        .map(
+                          (value) => DropdownMenuItem<int>(
+                            value: value,
+                            child: Text('$value'),
+                          ),
+                        )
+                        .toList(growable: false),
+                    onChanged: (value) {
+                      if (value == null) return;
+                      onChanged(settings.copyWith(mtu: value));
+                    },
+                  );
                 },
               ),
             ],
@@ -2732,8 +2799,8 @@ class _AutoKeysCard extends StatelessWidget {
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: AppTheme.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: AppTheme.primary.withValues(alpha: 0.2)),
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        border: Border.all(color: AppTheme.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -2849,8 +2916,9 @@ class _CustomSourcesCard extends StatefulWidget {
 class _CustomSourcesCardState extends State<_CustomSourcesCard> {
   final _nameController = TextEditingController();
   final _urlController = TextEditingController();
-  CustomSourceType _selectedType = CustomSourceType.url;
+  CustomSourceType _selectedType = CustomSourceType.subscription;
   KeyListType _selectedListType = KeyListType.blackList;
+  bool _submitting = false;
 
   @override
   void dispose() {
@@ -2859,41 +2927,128 @@ class _CustomSourcesCardState extends State<_CustomSourcesCard> {
     super.dispose();
   }
 
+  Future<void> _pasteUrl() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text?.trim() ?? '';
+    if (!mounted) return;
+    if (text.isEmpty) {
+      _showError(_t(context, 'Буфер обмена пуст', 'Clipboard is empty'));
+      return;
+    }
+    setState(() {
+      _urlController.text = text;
+    });
+  }
+
   Future<void> _addCustomSource() async {
+    if (_submitting) return;
     final name = _nameController.text.trim();
     final urlOrPath = _urlController.text.trim();
 
-    if (name.isEmpty || urlOrPath.isEmpty) {
-      _showError(_t(context, 'Заполните все поля', 'Fill in all fields'));
+    if (urlOrPath.isEmpty ||
+        (_selectedType == CustomSourceType.localFile && name.isEmpty)) {
+      _showError(
+        _selectedType == CustomSourceType.localFile
+            ? _t(context, 'Заполните название и путь к файлу',
+                'Fill in name and file path')
+            : _t(context, 'Вставьте ссылку подписки или источника',
+                'Paste a subscription or source URL'),
+      );
       return;
     }
 
-    final source = CustomKeySource(
-      id: DateTime.now().millisecondsSinceEpoch.toString(),
-      name: name,
-      type: _selectedType,
-      url: (_selectedType == CustomSourceType.url ||
-              _selectedType == CustomSourceType.subscription)
-          ? urlOrPath
-          : null,
-      filePath: _selectedType == CustomSourceType.localFile ? urlOrPath : null,
-      listType: _selectedListType,
-    );
+    setState(() => _submitting = true);
+    try {
+      if (_selectedType == CustomSourceType.subscription ||
+          _selectedType == CustomSourceType.url) {
+        final result = await widget.provider.importFromLinkOrUri(
+          urlOrPath,
+          customName: name.isNotEmpty ? name : null,
+          listType: _selectedListType,
+        );
+        if (!mounted) return;
+        if (!result.ok) {
+          _showError(result.message);
+          return;
+        }
+        setState(() {
+          _nameController.clear();
+          _urlController.clear();
+          _selectedType = CustomSourceType.subscription;
+          _selectedListType = KeyListType.blackList;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(result.message),
+            backgroundColor: AppTheme.connected,
+            duration: const Duration(seconds: 2),
+          ),
+        );
+        return;
+      }
 
-    await widget.provider.addCustomKeySource(source);
-    _nameController.clear();
-    _urlController.clear();
-    _selectedType = CustomSourceType.url;
-    _selectedListType = KeyListType.blackList;
+      final source = CustomKeySource(
+        id: DateTime.now().millisecondsSinceEpoch.toString(),
+        name: name,
+        type: CustomSourceType.localFile,
+        filePath: urlOrPath,
+        listType: _selectedListType,
+      );
 
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(_t(context, 'Источник добавлен', 'Source added')),
-        backgroundColor: AppTheme.connected,
-        duration: Duration(seconds: 2),
+      await widget.provider.addCustomKeySource(source);
+      if (!mounted) return;
+      setState(() {
+        _nameController.clear();
+        _urlController.clear();
+        _selectedType = CustomSourceType.subscription;
+        _selectedListType = KeyListType.blackList;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(_t(context, 'Источник добавлен', 'Source added')),
+          backgroundColor: AppTheme.connected,
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _submitting = false);
+      }
+    }
+  }
+
+  Future<void> _confirmDeleteSource(CustomKeySource source) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        backgroundColor: AppTheme.surface,
+        title: Text(
+          _t(context, 'Удалить источник?', 'Delete source?'),
+          style: const TextStyle(color: Colors.white),
+        ),
+        content: Text(
+          source.displayTitle,
+          style: const TextStyle(color: AppTheme.textSecondary, fontSize: 13),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(false),
+            child: Text(_t(context, 'Отмена', 'Cancel')),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.redAccent,
+              foregroundColor: Colors.white,
+            ),
+            child: Text(_t(context, 'Удалить', 'Delete')),
+          ),
+        ],
       ),
     );
+    if (confirmed == true) {
+      await widget.provider.deleteCustomKeySource(source.id);
+    }
   }
 
   void _showError(String message) {
@@ -2913,8 +3068,8 @@ class _CustomSourcesCardState extends State<_CustomSourcesCard> {
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: AppTheme.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: AppTheme.primary.withValues(alpha: 0.2)),
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        border: Border.all(color: AppTheme.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -2922,8 +3077,9 @@ class _CustomSourcesCardState extends State<_CustomSourcesCard> {
           // Список существующих источников
           if (sources.isNotEmpty) ...[
             Text(
-              _t(context, 'Добавленные источники:', 'Added sources:'),
-              style: TextStyle(
+              _t(context, 'Добавленные подписки и источники:',
+                  'Added subscriptions & sources:'),
+              style: const TextStyle(
                 color: Colors.white,
                 fontSize: 12,
                 fontWeight: FontWeight.w500,
@@ -2932,8 +3088,21 @@ class _CustomSourcesCardState extends State<_CustomSourcesCard> {
             const SizedBox(height: 8),
             ...sources.map((source) => _CustomSourceTile(
                   source: source,
-                  onDelete: () =>
-                      widget.provider.deleteCustomKeySource(source.id),
+                  refreshing: widget.provider.isRefreshingCustomSource(source.id),
+                  onRefresh: () async {
+                    final res =
+                        await widget.provider.refreshCustomKeySource(source.id);
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(res.message),
+                        backgroundColor:
+                            res.ok ? AppTheme.connected : Colors.redAccent,
+                        duration: const Duration(seconds: 2),
+                      ),
+                    );
+                  },
+                  onDelete: () => _confirmDeleteSource(source),
                   onToggle: (enabled) =>
                       widget.provider.toggleCustomKeySource(source.id, enabled),
                 )),
@@ -2942,23 +3111,45 @@ class _CustomSourcesCardState extends State<_CustomSourcesCard> {
             const SizedBox(height: 12),
           ],
 
-          // Форма добавления нового источника
-          Text(
-            _t(context, 'Добавить новый источник:', 'Add a new source:'),
-            style: TextStyle(
-              color: Colors.white,
-              fontSize: 12,
-              fontWeight: FontWeight.w500,
-            ),
+          // Форма добавления нового источника / подписки
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _t(
+                    context,
+                    'Добавить подписку (Happ / токен) или источник:',
+                    'Add subscription (Happ / token) or source:',
+                  ),
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+              TextButton.icon(
+                onPressed: _submitting ? null : _pasteUrl,
+                icon: const Icon(Icons.content_paste_rounded, size: 15),
+                label: Text(_t(context, 'Вставить', 'Paste')),
+              ),
+            ],
           ),
           const SizedBox(height: 8),
 
-          // Название
+          // Название (опционально для подписок — подхватится из Profile-Title)
           TextField(
             controller: _nameController,
+            enabled: !_submitting,
             decoration: InputDecoration(
-              hintText: _t(context, 'Название источника', 'Source name'),
-              hintStyle: const TextStyle(color: AppTheme.textSecondary),
+              hintText: _selectedType == CustomSourceType.localFile
+                  ? _t(context, 'Название источника', 'Source name')
+                  : _t(
+                      context,
+                      'Название (необязательно — подтянется из подписки)',
+                      'Name (optional — auto-detected from subscription)',
+                    ),
+              hintStyle: const TextStyle(color: AppTheme.textSecondary, fontSize: 12),
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(8),
                 borderSide: const BorderSide(color: AppTheme.primary),
@@ -2977,12 +3168,12 @@ class _CustomSourcesCardState extends State<_CustomSourcesCard> {
               final typeSelector = SegmentedButton<CustomSourceType>(
                 segments: [
                   ButtonSegment(
-                    value: CustomSourceType.url,
-                    label: Text('URL'),
-                  ),
-                  ButtonSegment(
                     value: CustomSourceType.subscription,
                     label: Text(_t(context, 'Подп.', 'Sub')),
+                  ),
+                  const ButtonSegment(
+                    value: CustomSourceType.url,
+                    label: Text('URL'),
                   ),
                   ButtonSegment(
                     value: CustomSourceType.localFile,
@@ -3038,13 +3229,12 @@ class _CustomSourcesCardState extends State<_CustomSourcesCard> {
           // URL или путь к файлу
           TextField(
             controller: _urlController,
+            enabled: !_submitting,
             decoration: InputDecoration(
               hintText: _selectedType == CustomSourceType.localFile
                   ? '/path/to/file'
-                  : _selectedType == CustomSourceType.subscription
-                      ? 'https://host/sub/token  или  ssconf://...  sub://...'
-                      : 'https://...  или  ssconf://...',
-              hintStyle: const TextStyle(color: AppTheme.textSecondary),
+                  : 'https://host/sub/token · happ://add/... · sub://... · ssconf://...',
+              hintStyle: const TextStyle(color: AppTheme.textSecondary, fontSize: 12),
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(8),
                 borderSide: const BorderSide(color: AppTheme.primary),
@@ -3055,13 +3245,13 @@ class _CustomSourcesCardState extends State<_CustomSourcesCard> {
             style: const TextStyle(color: Colors.white),
             maxLines: 2,
           ),
-          if (_selectedType == CustomSourceType.subscription) ...[
+          if (_selectedType != CustomSourceType.localFile) ...[
             const SizedBox(height: 4),
             Text(
               _t(
                 context,
-                'Форматы ответа: ss:// / vless:// / Base64-список · SIP008 JSON · Clash YAML',
-                'Response formats: ss// / vless:// / Base64 list · SIP008 JSON · Clash YAML',
+                'Совместимо с Happ, Marzban, Remnawave, 3X-UI, Hiddify: URI/Base64, Sing-box/Xray/SIP008 JSON, Clash YAML. Токены шифруются.',
+                'Compatible with Happ, Marzban, Remnawave, 3X-UI, Hiddify: URI/Base64, Sing-box/Xray/SIP008 JSON, Clash YAML. Tokens are encrypted.',
               ),
               style: const TextStyle(
                 color: AppTheme.textSecondary,
@@ -3075,9 +3265,22 @@ class _CustomSourcesCardState extends State<_CustomSourcesCard> {
           SizedBox(
             width: double.infinity,
             child: ElevatedButton.icon(
-              onPressed: _addCustomSource,
-              icon: const Icon(Icons.add, size: 16),
-              label: Text(_t(context, 'Добавить источник', 'Add source')),
+              onPressed: _submitting ? null : _addCustomSource,
+              icon: _submitting
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(Icons.add, size: 16),
+              label: Text(
+                _submitting
+                    ? _t(context, 'Загрузка подписки…', 'Loading subscription...')
+                    : _t(context, 'Добавить', 'Add'),
+              ),
               style: ElevatedButton.styleFrom(
                 backgroundColor: AppTheme.primary,
                 foregroundColor: Colors.white,
@@ -3095,7 +3298,7 @@ class _CustomSourcesCardState extends State<_CustomSourcesCard> {
               child: Text(
                 _t(context, 'Пользовательские источники не добавлены',
                     'No custom sources added'),
-                style: TextStyle(
+                style: const TextStyle(
                   color: AppTheme.textSecondary,
                   fontSize: 11,
                 ),
@@ -3110,27 +3313,46 @@ class _CustomSourcesCardState extends State<_CustomSourcesCard> {
 
 class _CustomSourceTile extends StatelessWidget {
   final CustomKeySource source;
+  final bool refreshing;
+  final VoidCallback onRefresh;
   final VoidCallback onDelete;
   final ValueChanged<bool> onToggle;
 
   const _CustomSourceTile({
     required this.source,
+    required this.refreshing,
+    required this.onRefresh,
     required this.onDelete,
     required this.onToggle,
   });
 
+  String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    double val = bytes / 1024.0;
+    var idx = 0;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+    }
+    return '${val.toStringAsFixed(val >= 100 ? 0 : 1)} ${units[idx]}';
+  }
+
   @override
   Widget build(BuildContext context) {
+    final exp = source.expireDateUtc?.toLocal();
     return Container(
-      margin: const EdgeInsets.only(bottom: 8),
+      margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.3),
-        borderRadius: BorderRadius.circular(8),
+        color: AppTheme.background.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
         border: Border.all(
-          color: source.enabled
-              ? AppTheme.primary.withValues(alpha: 0.3)
-              : AppTheme.textSecondary.withValues(alpha: 0.2),
+          color: source.isExpired
+              ? AppTheme.error.withValues(alpha: 0.5)
+              : source.enabled
+                  ? AppTheme.primary.withValues(alpha: 0.35)
+                  : AppTheme.border,
         ),
       ),
       child: Column(
@@ -3143,16 +3365,18 @@ class _CustomSourceTile extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      source.name,
+                      source.displayTitle,
                       style: const TextStyle(
                         color: Colors.white,
                         fontSize: 13,
                         fontWeight: FontWeight.w500,
                       ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      '${source.type == CustomSourceType.url ? 'URL' : source.type == CustomSourceType.subscription ? _t(context, 'Подписка', 'Subscription') : _t(context, 'Локальный файл', 'Local file')} • ${source.listType == KeyListType.blackList ? 'Black' : 'White'}',
+                      '${source.type == CustomSourceType.url ? 'URL' : source.type == CustomSourceType.subscription ? _t(context, 'Подписка', 'Subscription') : _t(context, 'Локальный файл', 'Local file')} • ${source.listType == KeyListType.blackList ? 'Black' : 'White'}${source.updateIntervalHours != null ? ' • ${_t(context, 'авто ${source.updateIntervalHours}ч', 'auto ${source.updateIntervalHours}h')}' : ''}',
                       style: const TextStyle(
                         color: AppTheme.textSecondary,
                         fontSize: 11,
@@ -3161,6 +3385,24 @@ class _CustomSourceTile extends StatelessWidget {
                   ],
                 ),
               ),
+              if (refreshing)
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 10),
+                  child: SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: AppTheme.primary,
+                    ),
+                  ),
+                )
+              else
+                IconButton(
+                  icon: const Icon(Icons.refresh_rounded, size: 18),
+                  color: AppTheme.primary,
+                  onPressed: onRefresh,
+                ),
               Checkbox(
                 value: source.enabled,
                 onChanged: (value) => onToggle(value ?? false),
@@ -3176,15 +3418,85 @@ class _CustomSourceTile extends StatelessWidget {
               ),
             ],
           ),
-          if (source.url != null && source.url!.isNotEmpty) ...[
-            const SizedBox(height: 8),
+          if (source.maskedUrl.isNotEmpty) ...[
+            const SizedBox(height: 6),
             Text(
-              source.url!,
-              style: const TextStyle(
+              source.maskedUrl,
+              style: AppTheme.monoStyle.copyWith(
                 color: AppTheme.textSecondary,
+                fontSize: 10.5,
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ],
+          if (source.hasUsageStats || exp != null) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                if (source.hasTrafficLimit)
+                  Text(
+                    '${_formatBytes(source.usedBytes)} / ${_formatBytes(source.totalBytes!)}',
+                    style: const TextStyle(
+                      color: Colors.white70,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  )
+                else if (source.hasUsageStats)
+                  Text(
+                    _t(
+                      context,
+                      'Трафик: ${_formatBytes(source.usedBytes)} (безлимит)',
+                      'Traffic: ${_formatBytes(source.usedBytes)} (unlimited)',
+                    ),
+                    style: const TextStyle(
+                      color: Colors.white70,
+                      fontSize: 11,
+                    ),
+                  ),
+                const Spacer(),
+                if (exp != null)
+                  Text(
+                    source.isExpired
+                        ? _t(context, 'Истекла', 'Expired')
+                        : '${_t(context, 'до', 'until')} ${exp.day.toString().padLeft(2, '0')}.${exp.month.toString().padLeft(2, '0')}.${exp.year}',
+                    style: TextStyle(
+                      color: source.isExpired
+                          ? Colors.redAccent
+                          : AppTheme.connected,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+              ],
+            ),
+            if (source.trafficUsageFraction != null) ...[
+              const SizedBox(height: 4),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: LinearProgressIndicator(
+                  value: source.trafficUsageFraction,
+                  minHeight: 4,
+                  backgroundColor: AppTheme.surfaceVariant,
+                  valueColor: AlwaysStoppedAnimation<Color>(
+                    source.trafficUsageFraction! > 0.9
+                        ? Colors.redAccent
+                        : AppTheme.primary,
+                  ),
+                ),
+              ),
+            ],
+          ],
+          if (source.announce != null && source.announce!.trim().isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              source.announce!.trim(),
+              style: const TextStyle(
+                color: AppTheme.primaryLight,
                 fontSize: 10,
               ),
-              maxLines: 2,
+              maxLines: 3,
               overflow: TextOverflow.ellipsis,
             ),
           ],

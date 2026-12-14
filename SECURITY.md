@@ -13,7 +13,7 @@
 
 Use one of the following private channels:
 
-- **GitHub Security Advisories** — [Report a vulnerability](https://github.com/sota-project/hex-decensor/security/advisories/new) (preferred)
+- **GitHub Security Advisories** — [Report a vulnerability](https://github.com/vlouriet-lab/hex-tunnel/security/advisories/new) (preferred)
 - **Email** — contact the maintainer via the email listed on their GitHub profile
 
 ### What to include
@@ -48,4 +48,4 @@ Out of scope:
 
 ## Notes on VPN Security
 
-This application uses Android's built-in `VpnService` API. Network traffic security depends on the VPN server/key used. The app itself does not store, log, or transmit user traffic.
+This application uses Android's built-in `VpnService` API. Network traffic security depends on the VPN server/key used. Release builds do not persist `sing-box` traffic logs on disk, and user secrets (manual keys, WARP keys, subscription URLs) are stored encrypted via Android Keystore.

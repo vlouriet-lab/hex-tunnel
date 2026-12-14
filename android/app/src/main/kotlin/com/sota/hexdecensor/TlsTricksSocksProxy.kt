@@ -7,7 +7,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -17,6 +20,8 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.MessageDigest
+import java.security.SecureRandom
 import kotlin.math.min
 import kotlin.random.Random
 
@@ -78,7 +83,30 @@ class TlsTricksSocksProxy(
 ) {
     companion object {
         private const val TAG = "TlsTricksProxy"
+        private const val MAX_CONCURRENT_CLIENTS = 128
+        private const val HANDSHAKE_TIMEOUT_MS = 10_000
+        private const val CONNECT_TIMEOUT_MS = 12_000
+        private const val RELAY_IDLE_TIMEOUT_MS = 120_000
+
+        private fun generateRandomHex(bytesCount: Int): String {
+            val bytes = ByteArray(bytesCount)
+            SecureRandom().nextBytes(bytes)
+            val sb = StringBuilder(bytesCount * 2)
+            for (b in bytes) {
+                sb.append(String.format("%02x", b))
+            }
+            return sb.toString()
+        }
     }
+
+    // Per-session RFC 1929 SOCKS5 credentials so unprivileged local apps
+    // cannot abuse this protected socket proxy to bypass the VPN tunnel.
+    val authUsername: String = generateRandomHex(12)
+    val authPassword: String = generateRandomHex(24)
+
+    private val authUsernameBytes: ByteArray = authUsername.toByteArray(Charsets.UTF_8)
+    private val authPasswordBytes: ByteArray = authPassword.toByteArray(Charsets.UTF_8)
+    private val clientSemaphore = Semaphore(MAX_CONCURRENT_CLIENTS)
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var acceptJob: Job? = null
@@ -94,7 +122,11 @@ class TlsTricksSocksProxy(
             while (!socket.isClosed) {
                 try {
                     val client = socket.accept()
-                    launch { handleClient(client) }
+                    launch {
+                        clientSemaphore.withPermit {
+                            handleClient(client)
+                        }
+                    }
                 } catch (_: Exception) {
                     if (!socket.isClosed) {
                         Log.w(TAG, "accept failed")
@@ -102,7 +134,11 @@ class TlsTricksSocksProxy(
                 }
             }
         }
-        Log.i(TAG, "Started on 127.0.0.1:${socket.localPort} fragment=${options.fragmentEnabled} mixedSni=${options.mixedSniCase} padding=${options.paddingEnabled}")
+        Log.i(
+            TAG,
+            "Started authenticated SOCKS5 on 127.0.0.1:${socket.localPort} " +
+                "fragment=${options.fragmentEnabled} mixedSni=${options.mixedSniCase} padding=${options.paddingEnabled}",
+        )
         return socket.localPort
     }
 
@@ -115,38 +151,45 @@ class TlsTricksSocksProxy(
         scope.cancel()
     }
 
-    private fun handleClient(client: Socket) {
+    private suspend fun handleClient(client: Socket) {
         client.use { clientSocket ->
             var remote: Socket? = null
             try {
                 clientSocket.tcpNoDelay = true
+                clientSocket.soTimeout = HANDSHAKE_TIMEOUT_MS
                 val input = clientSocket.getInputStream()
                 val output = clientSocket.getOutputStream()
 
                 val dest = negotiateSocks5(input, output)
-                remote = Socket()
-                remote.tcpNoDelay = true
-                vpnService.protect(remote)
-                remote.connect(InetSocketAddress(dest.first, dest.second), 12_000)
+                validateDestination(dest.first, dest.second)
 
-                sendSocks5Success(output)
+                clientSocket.soTimeout = RELAY_IDLE_TIMEOUT_MS
+                remote = Socket().apply {
+                    tcpNoDelay = true
+                    soTimeout = RELAY_IDLE_TIMEOUT_MS
+                }
+                if (!vpnService.protect(remote)) {
+                    throw IllegalStateException("Failed to protect upstream socket")
+                }
+                remote.connect(InetSocketAddress(dest.first, dest.second), CONNECT_TIMEOUT_MS)
+
+                sendSocks5Reply(output, rep = 0x00)
 
                 val downstream = scope.launch {
                     try {
                         relayRaw(remote.getInputStream(), output)
-                    } catch (e: Exception) {
-                        // ignore downstream errors (like SocketException: Socket closed)
+                    } catch (_: Exception) {
                     }
                 }
 
                 try {
                     relayClientToRemote(input, remote.getOutputStream(), dest.first)
-                } catch (e: Exception) {
-                    // ignore upstream errors
+                } catch (_: Exception) {
+                } finally {
+                    downstream.cancel()
                 }
-                downstream.cancel()
             } catch (e: Exception) {
-                Log.w(TAG, "Client handling failed", e)
+                Log.w(TAG, "Client handling failed: ${e.message}")
             } finally {
                 try {
                     remote?.close()
@@ -162,10 +205,41 @@ class TlsTricksSocksProxy(
             throw IllegalStateException("Unsupported SOCKS version: $version")
         }
         val nMethods = readByte(input)
-        if (nMethods < 0) throw EOFException("SOCKS methods missing")
-        repeat(nMethods) { readByte(input) }
+        if (nMethods <= 0) throw EOFException("SOCKS methods missing")
+        val methods = readFully(input, nMethods)
 
-        output.write(byteArrayOf(0x05, 0x00))
+        // Require RFC 1929 Username/Password auth (0x02)
+        val supportsUserPass = methods.any { (it.toInt() and 0xFF) == 0x02 }
+        if (!supportsUserPass) {
+            output.write(byteArrayOf(0x05, 0xFF.toByte()))
+            output.flush()
+            throw SecurityException("SOCKS5 client did not offer RFC 1929 authentication")
+        }
+
+        output.write(byteArrayOf(0x05, 0x02))
+        output.flush()
+
+        // RFC 1929 subnegotiation: VER(1) ULEN(1) UNAME PLEN(1) PASSWD
+        val authVer = readByte(input)
+        if (authVer != 0x01) {
+            output.write(byteArrayOf(0x01, 0x01))
+            output.flush()
+            throw SecurityException("Unsupported RFC 1929 auth version: $authVer")
+        }
+        val uLen = readByte(input)
+        val uname = readFully(input, uLen)
+        val pLen = readByte(input)
+        val passwd = readFully(input, pLen)
+
+        val userOk = MessageDigest.isEqual(uname, authUsernameBytes)
+        val passOk = MessageDigest.isEqual(passwd, authPasswordBytes)
+        if (!userOk || !passOk) {
+            output.write(byteArrayOf(0x01, 0x01))
+            output.flush()
+            throw SecurityException("SOCKS5 authentication failed")
+        }
+
+        output.write(byteArrayOf(0x01, 0x00))
         output.flush()
 
         val reqVer = readByte(input)
@@ -174,6 +248,7 @@ class TlsTricksSocksProxy(
         val atyp = readByte(input)
 
         if (reqVer != 0x05 || cmd != 0x01) {
+            sendSocks5Reply(output, rep = 0x07)
             throw IllegalStateException("Unsupported SOCKS request")
         }
 
@@ -190,21 +265,49 @@ class TlsTricksSocksProxy(
             0x04 -> {
                 val raw = readFully(input, 16)
                 InetAddress.getByAddress(raw).hostAddress
+                    ?: throw IllegalStateException("Invalid IPv6 destination")
             }
-            else -> throw IllegalStateException("Unsupported ATYP: $atyp")
+            else -> {
+                sendSocks5Reply(output, rep = 0x08)
+                throw IllegalStateException("Unsupported ATYP: $atyp")
+            }
         }
 
         val portRaw = readFully(input, 2)
         val port = ((portRaw[0].toInt() and 0xFF) shl 8) or (portRaw[1].toInt() and 0xFF)
+        if (port !in 1..65535) {
+            sendSocks5Reply(output, rep = 0x01)
+            throw IllegalArgumentException("Invalid port: $port")
+        }
 
         return host to port
     }
 
-    private fun sendSocks5Success(output: OutputStream) {
+    private fun validateDestination(host: String, port: Int) {
+        if (host.isBlank() || port !in 1..65535) {
+            throw SecurityException("Invalid destination")
+        }
+        val normalized = host.trim().lowercase()
+        if (normalized == "localhost" || normalized.endsWith(".localhost")) {
+            throw SecurityException("Refusing loopback destination")
+        }
+        try {
+            val addr = InetAddress.getByName(normalized)
+            if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isLinkLocalAddress) {
+                throw SecurityException("Refusing local/link-local destination")
+            }
+        } catch (e: SecurityException) {
+            throw e
+        } catch (_: Exception) {
+            // Hostname resolution will occur on connect if literal check did not apply.
+        }
+    }
+
+    private fun sendSocks5Reply(output: OutputStream, rep: Int) {
         output.write(
             byteArrayOf(
                 0x05,
-                0x00,
+                rep.toByte(),
                 0x00,
                 0x01,
                 0x00,
@@ -218,7 +321,11 @@ class TlsTricksSocksProxy(
         output.flush()
     }
 
-    private fun relayClientToRemote(input: InputStream, output: OutputStream, destinationHost: String) {
+    private suspend fun relayClientToRemote(
+        input: InputStream,
+        output: OutputStream,
+        destinationHost: String,
+    ) {
         val buffer = ByteArray(8192)
         var initialProcessed = false
         val initialBuffer = ByteArrayOutputStream()
@@ -226,19 +333,34 @@ class TlsTricksSocksProxy(
         while (true) {
             val read = input.read(buffer)
             if (read <= 0) {
+                if (!initialProcessed && initialBuffer.size() > 0) {
+                    output.write(initialBuffer.toByteArray())
+                    output.flush()
+                }
                 return
             }
             val payload = buffer.copyOf(read)
 
             if (!initialProcessed) {
                 initialBuffer.write(payload)
+                val accumulated = initialBuffer.toByteArray()
+                // Immediately pass through non-TLS traffic (e.g. HTTP, SSH, raw TCP)
+                // without waiting for a fake TLS record length.
+                if (accumulated.isNotEmpty() && (accumulated[0].toInt() and 0xFF) != 0x16) {
+                    output.write(accumulated)
+                    output.flush()
+                    initialBuffer.reset()
+                    initialProcessed = true
+                    continue
+                }
+
                 val transformed = tryTransformInitialPayload(
-                    initialBuffer.toByteArray(),
+                    accumulated,
                     destinationHost,
                 )
                 if (transformed == null) {
                     if (initialBuffer.size() > 32768) {
-                        output.write(initialBuffer.toByteArray())
+                        output.write(accumulated)
                         output.flush()
                         initialBuffer.reset()
                         initialProcessed = true
@@ -260,11 +382,24 @@ class TlsTricksSocksProxy(
         payload: ByteArray,
         destinationHost: String,
     ): ByteArray? {
+        if (payload.isEmpty()) {
+            return null
+        }
+        // Only buffer/inspect TLS Handshake records (0x16) with valid TLS version major byte (0x03).
+        if ((payload[0].toInt() and 0xFF) != 0x16) {
+            return payload
+        }
         if (payload.size < 5) {
             return null
         }
+        if ((payload[1].toInt() and 0xFF) != 0x03) {
+            return payload
+        }
 
         val recordLength = readU16(payload, 3)
+        if (recordLength <= 0 || recordLength > 16384) {
+            return payload
+        }
         val recordEnd = 5 + recordLength
         if (payload.size < recordEnd) {
             return null
@@ -317,22 +452,21 @@ class TlsTricksSocksProxy(
         return out
     }
 
-    private fun writeWithTricks(output: OutputStream, payload: ByteArray) {
-        val basePayload = payload
+    private suspend fun writeWithTricks(output: OutputStream, payload: ByteArray) {
         if (!options.fragmentEnabled) {
-            output.write(basePayload)
+            output.write(payload)
             output.flush()
             return
         }
 
         var offset = 0
-        while (offset < basePayload.size) {
-            val chunk = min(options.fragmentSize, basePayload.size - offset)
-            output.write(basePayload, offset, chunk)
+        while (offset < payload.size) {
+            val chunk = min(options.fragmentSize, payload.size - offset)
+            output.write(payload, offset, chunk)
             output.flush()
             offset += chunk
-            if (offset < basePayload.size) {
-                Thread.sleep(options.fragmentSleepMs.toLong())
+            if (offset < payload.size) {
+                delay(options.fragmentSleepMs.toLong())
             }
         }
     }

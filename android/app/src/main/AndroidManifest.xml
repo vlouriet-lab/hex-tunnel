@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Permissions -->
@@ -24,6 +24,7 @@
         android:roundIcon="@drawable/ic_launcher"
         android:allowBackup="false"
         android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:networkSecurityConfig="@xml/network_security_config"
         android:hardwareAccelerated="true">
 
@@ -44,15 +45,25 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
+            <!-- Subscription & key import deep links (Happ / V2Ray / SIP008 / Hex Tunnel) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="happ" />
+                <data android:scheme="hextunnel" />
+                <data android:scheme="sub" />
+                <data android:scheme="ssconf" />
+                <data android:scheme="v2raytun" />
+            </intent-filter>
         </activity>
 
-        <!-- VPN Service — requires BIND_VPN_SERVICE permission -->
+        <!-- VPN Service — runs in main process for clean state synchronization -->
         <service
             android:name=".HexVpnService"
             android:exported="false"
             android:foregroundServiceType="specialUse"
-            android:permission="android.permission.BIND_VPN_SERVICE"
-            android:process=":vpn">
+            android:permission="android.permission.BIND_VPN_SERVICE">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="vpn_tunnel" />

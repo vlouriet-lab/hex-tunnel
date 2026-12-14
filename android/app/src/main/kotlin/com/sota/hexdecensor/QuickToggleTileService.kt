@@ -1,12 +1,19 @@
 package com.sota.hexdecensor
 
+import android.app.PendingIntent
 import android.content.Intent
+import android.graphics.drawable.Icon
+import android.net.VpnService
 import android.os.Build
-import android.app.ActivityManager
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import android.util.Log
 
 class QuickToggleTileService : TileService() {
+
+    companion object {
+        private const val TAG = "QuickToggleTileService"
+    }
 
     override fun onStartListening() {
         super.onStartListening()
@@ -27,16 +34,17 @@ class QuickToggleTileService : TileService() {
             return
         }
 
-        // If no cached profile/config exists, open the app so user can connect once.
+        // If VPN permission is missing/revoked or no cached config exists,
+        // open the app so the user can grant permission or connect once.
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val pending = android.app.PendingIntent.getActivity(
+            val pending = PendingIntent.getActivity(
                 this,
                 0,
                 launchIntent,
-                android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             startActivityAndCollapse(pending)
         } else {
@@ -46,7 +54,14 @@ class QuickToggleTileService : TileService() {
     }
 
     private fun startVpnFromCache(): Boolean {
-        val prefs = PrefsHelper.getEncryptedPrefs(this, HexVpnService.QUICK_TOGGLE_PREFS)
+        // Check VPN consent first: if revoked, open MainActivity instead of failing silently.
+        if (VpnService.prepare(this) != null) {
+            Log.i(TAG, "VPN permission not granted; launching MainActivity")
+            return false
+        }
+
+        val prefs = PrefsHelper.getEncryptedPrefsOrNull(this, HexVpnService.QUICK_TOGGLE_PREFS)
+            ?: return false
         val config = prefs.getString(HexVpnService.QUICK_TOGGLE_CONFIG, null)
         if (config.isNullOrBlank()) {
             return false
@@ -65,42 +80,48 @@ class QuickToggleTileService : TileService() {
         val offlineDeblockBundle =
             prefs.getString(HexVpnService.QUICK_TOGGLE_OFFLINE_DEBLOCK_RUNTIME_BUNDLE, null)
 
+        val payload = VpnStartPayload(
+            sessionId = "tile-${System.currentTimeMillis()}",
+            configJson = config,
+            splitMode = splitMode,
+            packageNames = packageList,
+            privateDnsServer = dnsServer,
+            privateDnsHostname = dnsHostname,
+            notificationRegion = notificationRegion,
+            connectionMode = connectionMode,
+            offlineDeblockSettings = offlineDeblockSettings,
+            offlineDeblockRuntimeBundle = offlineDeblockBundle,
+        )
+        VpnRuntimeState.stageStartPayload(payload)
+
         val intent = Intent(this, HexVpnService::class.java).apply {
             action = HexVpnService.ACTION_START
-            putExtra(HexVpnService.EXTRA_SESSION_ID, "tile-${System.currentTimeMillis()}")
-            putExtra(HexVpnService.EXTRA_CONFIG, config)
-            putExtra(HexVpnService.EXTRA_SPLIT_MODE, splitMode)
-            putStringArrayListExtra(HexVpnService.EXTRA_PACKAGE_LIST, ArrayList(packageList))
-            putExtra(HexVpnService.EXTRA_DNS_SERVER, dnsServer)
-            putExtra(HexVpnService.EXTRA_DNS_HOSTNAME, dnsHostname)
-            putExtra(HexVpnService.EXTRA_NOTIFICATION_REGION, notificationRegion)
-            putExtra(HexVpnService.EXTRA_CONNECTION_MODE, connectionMode)
-            putExtra(HexVpnService.EXTRA_OFFLINE_DEBLOCK_SETTINGS, offlineDeblockSettings)
-            putExtra(HexVpnService.EXTRA_OFFLINE_DEBLOCK_RUNTIME_BUNDLE, offlineDeblockBundle)
         }
         startForegroundService(intent)
         return true
     }
 
     private fun stopVpnFromTile() {
-        val intent = Intent(this, HexVpnService::class.java).apply {
-            action = HexVpnService.ACTION_STOP
+        if (!VpnRuntimeState.isActive) {
+            return
         }
-        startForegroundService(intent)
+        try {
+            // Never use startForegroundService() for ACTION_STOP because the service
+            // stops itself without calling startForeground().
+            val intent = Intent(this, HexVpnService::class.java).apply {
+                action = HexVpnService.ACTION_STOP
+            }
+            startService(intent)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to stop VPN service from tile", e)
+        }
     }
 
     private fun isVpnActive(): Boolean {
-        @Suppress("DEPRECATION")
-        val running = (getSystemService(ACTIVITY_SERVICE) as ActivityManager)
-            .getRunningServices(Int.MAX_VALUE)
-            .any { it.service.className == HexVpnService::class.java.name }
-        if (running) {
+        if (VpnRuntimeState.isActive) {
             return true
         }
-
-        val status = PrefsHelper.getEncryptedPrefs(this, HexVpnService.QUICK_TOGGLE_PREFS)
-            .getString(HexVpnService.QUICK_TOGGLE_LAST_STATUS, "stopped")
-            ?: "stopped"
+        val status = VpnRuntimeState.currentSnapshot().status
         return status == "connected" || status == "connecting"
     }
 
@@ -111,7 +132,7 @@ class QuickToggleTileService : TileService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = getTileSubtitle(active)
         }
-        tile.icon = android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_qs_hex)
+        tile.icon = Icon.createWithResource(this, R.drawable.ic_qs_hex)
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.updateTile()
     }
@@ -120,10 +141,7 @@ class QuickToggleTileService : TileService() {
         if (!active) {
             return getString(R.string.tile_subtitle_off)
         }
-        val region = PrefsHelper.getEncryptedPrefs(this, HexVpnService.QUICK_TOGGLE_PREFS)
-            .getString(HexVpnService.QUICK_TOGGLE_LAST_REGION, null)
-            ?.trim()
-            .orEmpty()
+        val region = VpnRuntimeState.currentSnapshot().region.trim()
         return if (region.isNotEmpty()) {
             region
         } else {

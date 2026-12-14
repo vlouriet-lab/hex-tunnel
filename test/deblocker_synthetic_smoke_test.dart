@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hex_decensor/config/singbox_config_generator.dart';
 import 'package:hex_decensor/models/deblocker_runtime_bundle.dart';
@@ -239,6 +240,102 @@ void main() {
         result.issues.any((issue) => issue.code == 'missing_grpc_service'),
         isTrue,
       );
+    });
+
+    test('Ed25519 cryptographic signature verifies valid bundle and rejects tampering',
+        () async {
+      final ed25519 = Ed25519();
+      final keyPair1 = await ed25519.newKeyPair();
+      final pubKey1 = await keyPair1.extractPublicKey();
+      final keyPair2 = await ed25519.newKeyPair();
+      final pubKey2 = await keyPair2.extractPublicKey();
+      final wrongKeyPair = await ed25519.newKeyPair();
+
+      final pinnedKeys = <String, SimplePublicKey>{
+        'k1': pubKey1,
+        'k2': pubKey2,
+      };
+
+      final unsigned = _buildAllowlistedBundle();
+      final signed = await integrityService.signBundleEd25519(
+        unsigned,
+        keyPair: keyPair1,
+        keyId: 'k1',
+      );
+
+      // 1. Valid signature passes with ed25519Verified == true
+      final okResult = await integrityService.verifyCryptographic(
+        signed,
+        trustedPublicKeys: pinnedKeys,
+        requireEd25519: true,
+      );
+      expect(okResult.isValid, isTrue);
+      expect(okResult.ed25519Verified, isTrue);
+      expect(okResult.verifiedKeyId, 'k1');
+
+      // 2. Tampering with ingress host fails verification even if checksum recomputed
+      final tamperedHost = signed.copyWith(
+        ingressConfig: signed.ingressConfig!.copyWith(
+          edgeHost: 'evil.attacker.example',
+        ),
+      );
+      final tamperedWithRecomputedChecksum = tamperedHost.copyWith(
+        checksum: integrityService.computeChecksum(tamperedHost),
+      );
+      final tamperedResult = await integrityService.verifyCryptographic(
+        tamperedWithRecomputedChecksum,
+        trustedPublicKeys: pinnedKeys,
+        requireEd25519: true,
+      );
+      expect(tamperedResult.isValid, isFalse);
+      expect(
+        tamperedResult.status,
+        DeblockerBundleIntegrityStatus.invalidSignature,
+      );
+
+      // 3. Signature from wrong private key fails
+      final wrongSigned = await integrityService.signBundleEd25519(
+        unsigned,
+        keyPair: wrongKeyPair,
+        keyId: 'k1',
+      );
+      final wrongKeyResult = await integrityService.verifyCryptographic(
+        wrongSigned,
+        trustedPublicKeys: pinnedKeys,
+        requireEd25519: true,
+      );
+      expect(wrongKeyResult.isValid, isFalse);
+      expect(
+        wrongKeyResult.status,
+        DeblockerBundleIntegrityStatus.invalidSignature,
+      );
+
+      // 4. sha256:-only self-signed bundle is rejected when Ed25519 keys are pinned
+      final selfSignedOnly = integrityService.attachIntegrityMetadata(unsigned);
+      final rejectedSelfSigned = await integrityService.verifyCryptographic(
+        selfSignedOnly,
+        trustedPublicKeys: pinnedKeys,
+        requireEd25519: true,
+      );
+      expect(rejectedSelfSigned.isValid, isFalse);
+      expect(
+        rejectedSelfSigned.status,
+        DeblockerBundleIntegrityStatus.unsupportedSignature,
+      );
+
+      // 5. Key rotation: signing with k2 also succeeds
+      final rotatedSigned = await integrityService.signBundleEd25519(
+        unsigned,
+        keyPair: keyPair2,
+        keyId: 'k2',
+      );
+      final rotatedResult = await integrityService.verifyCryptographic(
+        rotatedSigned,
+        trustedPublicKeys: pinnedKeys,
+        requireEd25519: true,
+      );
+      expect(rotatedResult.isValid, isTrue);
+      expect(rotatedResult.verifiedKeyId, 'k2');
     });
   });
 }

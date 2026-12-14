@@ -253,8 +253,19 @@ class AdaptiveTunnelPolicy {
           transport: selectedTransport,
           nowMs: nowMs,
         )) {
-      selectedTransport = 'ws';
-      notes.add('switch to WS after xhttp failures');
+      final fallback = _nextTransport(selectedTransport);
+      if (fallback != null &&
+          fallback != selectedTransport &&
+          !_isTransportKeyInCooldown(
+            current,
+            protocol: profile.protocol,
+            transport: fallback,
+            nowMs: nowMs,
+          )) {
+        final previous = selectedTransport;
+        selectedTransport = fallback;
+        notes.add('switch to ${fallback.toUpperCase()} after $previous failures');
+      }
     }
 
     if (fingerprintSpoofingEnabled && profile.tlsEnabled) {

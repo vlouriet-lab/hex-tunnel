@@ -1,13 +1,15 @@
 package com.sota.hexdecensor
 
+import android.Manifest
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.Manifest
-import android.os.Build
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterFragmentActivity
@@ -16,21 +18,24 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 
 /**
- * MainActivity — entry point of the application.
+ * MainActivity — entry point of Hex Tunnel.
  *
- * Extends FlutterFragmentActivity (→ FragmentActivity → ComponentActivity) so that
- * the modern Activity Result API (registerForActivityResult) is available directly,
- * eliminating the deprecated startActivityForResult / onActivityResult pair.
+ * Manages Flutter MethodChannels/EventChannels, VPN permission flow, and
+ * subscription/key import deep links (happ://, hextunnel://, sub://, ssconf://, v2raytun://).
  */
 class MainActivity : FlutterFragmentActivity() {
 
     companion object {
         const val SINGBOX_CHANNEL = "hex_decensor/singbox"
-        const val STATUS_CHANNEL  = "hex_decensor/status"
+        const val STATUS_CHANNEL = "hex_decensor/status"
+        const val DEEPLINK_CHANNEL = "hex_decensor/deeplinks"
     }
 
     private lateinit var bridge: SingBoxBridge
     private var pendingConfig: PendingVpnConfig? = null
+    private var initialDeepLink: String? = null
+    private var deepLinkSink: EventChannel.EventSink? = null
+
     private val permissionHandler = Handler(Looper.getMainLooper())
     private val permissionTimeoutRunnable = Runnable {
         if (bridge.pendingResult != null || pendingConfig != null) {
@@ -38,7 +43,7 @@ class MainActivity : FlutterFragmentActivity() {
             bridge.pendingResult?.error(
                 "VPN_PERMISSION_TIMEOUT",
                 "VPN permission dialog timed out",
-                null
+                null,
             )
             bridge.pendingResult = null
         }
@@ -47,8 +52,6 @@ class MainActivity : FlutterFragmentActivity() {
     private val notificationsPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
 
-    // Registered at class initialisation time — safe because FlutterFragmentActivity
-    // is a ComponentActivity and lifecycle-aware registration is guaranteed.
     private val vpnPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             handleVpnPermissionResult(result.resultCode)
@@ -67,6 +70,30 @@ class MainActivity : FlutterFragmentActivity() {
         val offlineDeblockRuntimeBundle: String?,
     )
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        captureDeepLink(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureDeepLink(intent)
+    }
+
+    private fun captureDeepLink(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val rawUri = intent.dataString?.trim().orEmpty()
+        if (rawUri.isEmpty()) return
+
+        val sink = deepLinkSink
+        if (sink != null) {
+            runOnUiThread { sink.success(rawUri) }
+        } else {
+            initialDeepLink = rawUri
+        }
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
@@ -74,10 +101,9 @@ class MainActivity : FlutterFragmentActivity() {
 
         bridge = SingBoxBridge(this)
 
-        // Main method channel
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
-            SINGBOX_CHANNEL
+            SINGBOX_CHANNEL,
         ).setMethodCallHandler { call, result ->
             when (call.method) {
                 "start" -> {
@@ -102,29 +128,52 @@ class MainActivity : FlutterFragmentActivity() {
                         connectionMode,
                         offlineDeblockSettings,
                         offlineDeblockRuntimeBundle,
-                        result
+                        result,
                     )
                 }
                 "stop" -> bridge.stop(result)
                 "isRunning" -> result.success(bridge.isRunning())
                 "getInstalledApps" -> result.success(listInstalledApps())
                 "testLatency" -> {
-                    val server  = call.argument<String>("server") ?: ""
-                    val port    = call.argument<Int>("port") ?: 443
+                    val server = call.argument<String>("server") ?: ""
+                    val port = call.argument<Int>("port") ?: 443
                     bridge.testLatency(server, port, result)
                 }
                 "getStatus" -> result.success(bridge.getStatusMap())
                 "getPrivateDnsConfig" -> result.success(getPrivateDnsConfig())
                 "getAppDir" -> result.success(applicationContext.filesDir.absolutePath)
+                "getCacheDir" -> result.success(applicationContext.cacheDir.absolutePath)
+                "getInitialDeepLink" -> {
+                    val link = initialDeepLink
+                    initialDeepLink = null
+                    result.success(link)
+                }
                 else -> result.notImplemented()
             }
         }
 
-        // Status event channel — streams status updates to Flutter
         EventChannel(
             flutterEngine.dartExecutor.binaryMessenger,
-            STATUS_CHANNEL
+            STATUS_CHANNEL,
         ).setStreamHandler(bridge.eventStreamHandler)
+
+        EventChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            DEEPLINK_CHANNEL,
+        ).setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                deepLinkSink = events
+                val pending = initialDeepLink
+                if (pending != null && events != null) {
+                    initialDeepLink = null
+                    runOnUiThread { events.success(pending) }
+                }
+            }
+
+            override fun onCancel(arguments: Any?) {
+                deepLinkSink = null
+            }
+        })
     }
 
     // ── VPN permission flow ──────────────────────────────────────────────────
@@ -140,11 +189,10 @@ class MainActivity : FlutterFragmentActivity() {
         connectionMode: String,
         offlineDeblockSettings: String?,
         offlineDeblockRuntimeBundle: String?,
-        result: MethodChannel.Result
+        result: MethodChannel.Result,
     ) {
         val intent = VpnService.prepare(this)
         if (intent == null) {
-            // Permission already granted
             bridge.startService(
                 sessionId,
                 configJson,
@@ -156,7 +204,7 @@ class MainActivity : FlutterFragmentActivity() {
                 connectionMode,
                 offlineDeblockSettings,
                 offlineDeblockRuntimeBundle,
-                result
+                result,
             )
             return
         }
@@ -165,7 +213,7 @@ class MainActivity : FlutterFragmentActivity() {
             result.error(
                 "VPN_PERMISSION_IN_PROGRESS",
                 "VPN permission request already in progress",
-                null
+                null,
             )
             return
         }
@@ -206,26 +254,25 @@ class MainActivity : FlutterFragmentActivity() {
                     config.connectionMode,
                     config.offlineDeblockSettings,
                     config.offlineDeblockRuntimeBundle,
-                    bridge.pendingResult
+                    bridge.pendingResult,
                 )
             } else {
                 bridge.pendingResult?.error(
                     "CONFIG_LOST",
                     "Pending config lost during activity result",
-                    null
+                    null,
                 )
             }
         } else {
             bridge.pendingResult?.error(
                 "VPN_PERMISSION_DENIED",
                 "User denied VPN permission",
-                null
+                null,
             )
         }
 
         bridge.pendingResult = null
     }
-
 
     private fun listInstalledApps(): List<Map<String, Any>> {
         val pm = packageManager
@@ -238,7 +285,7 @@ class MainActivity : FlutterFragmentActivity() {
                 mapOf(
                     "packageName" to app.packageName,
                     "label" to label,
-                    "systemApp" to ((app.flags and ApplicationInfo.FLAG_SYSTEM) != 0)
+                    "systemApp" to ((app.flags and ApplicationInfo.FLAG_SYSTEM) != 0),
                 )
             }
             .sortedBy { (it["label"] as String).lowercase() }
@@ -271,6 +318,10 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onDestroy() {
         permissionHandler.removeCallbacks(permissionTimeoutRunnable)
+        deepLinkSink = null
+        if (::bridge.isInitialized) {
+            bridge.dispose()
+        }
         super.onDestroy()
     }
 }

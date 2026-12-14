@@ -41,7 +41,7 @@
 
 1.  **Clone the repository:**
     ```bash
-    git clone https://github.com/yourusername/hex-tunnel.git
+    git clone https://github.com/vlouriet-lab/hex-tunnel.git
     cd hex-tunnel
     ```
 

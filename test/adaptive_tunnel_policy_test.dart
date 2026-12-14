@@ -187,7 +187,7 @@ void main() {
       expect(result.state.mitigationNote, contains('network cellular'));
     });
 
-    test('falls back to ws when current transport is in cooldown', () {
+    test('falls back to ws when xhttp is in cooldown', () {
       final state = AdaptiveTunnelPolicyState.empty().copyWith(
         transportCooldownUntilMs: const <String, int>{
           'vless|xhttp': nowMs + 60000,
@@ -205,6 +205,26 @@ void main() {
 
       expect(result.transport, 'ws');
       expect(result.state.mitigationNote, contains('switch to WS'));
+    });
+
+    test('falls back to xhttp when ws is in cooldown', () {
+      final state = AdaptiveTunnelPolicyState.empty().copyWith(
+        transportCooldownUntilMs: const <String, int>{
+          'vless|ws': nowMs + 60000,
+        },
+      );
+      final profile = buildProfile(transport: 'ws');
+
+      final result = AdaptiveTunnelPolicy.materialize(
+        state,
+        profile,
+        environmentKey: 'wifi',
+        nowMs: nowMs,
+        fingerprintSpoofingEnabled: true,
+      );
+
+      expect(result.transport, 'xhttp');
+      expect(result.state.mitigationNote, contains('switch to XHTTP'));
     });
 
     test('rotates fingerprint when current fingerprint is in cooldown', () {

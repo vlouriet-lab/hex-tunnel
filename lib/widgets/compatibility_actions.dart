@@ -324,6 +324,53 @@ class CompatibilityAppTile extends StatelessWidget {
 
   const CompatibilityAppTile({super.key, required this.app});
 
+  Future<void> _toggleBypass(
+    BuildContext context,
+    TunnelProvider provider,
+    bool enableBypass,
+  ) async {
+    if (enableBypass && provider.willInvertOnlySelectedOnBypass) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogCtx) => AlertDialog(
+          backgroundColor: AppTheme.surface,
+          title: Text(
+            _t(
+              context,
+              'Переключить режим разделения?',
+              'Switch split-tunneling mode?',
+            ),
+            style: const TextStyle(color: Colors.white),
+          ),
+          content: Text(
+            _t(
+              context,
+              'Сейчас выбран режим «Только выбранные приложения». Добавление исключения переключит режим на «Кроме выбранных» и очистит прежний список.',
+              'Split tunneling is currently set to “Only selected apps”. Adding an exclusion will switch to “Except selected” and clear the previous list.',
+            ),
+            style: const TextStyle(color: AppTheme.textSecondary, fontSize: 13),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(false),
+              child: Text(_t(context, 'Отмена', 'Cancel')),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(true),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.primary,
+                foregroundColor: Colors.white,
+              ),
+              child: Text(_t(context, 'Переключить', 'Switch')),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    }
+    provider.setVpnBypassForPackage(app.packageName, enableBypass);
+  }
+
   @override
   Widget build(BuildContext context) {
     return Selector<TunnelProvider, bool>(
@@ -333,8 +380,7 @@ class CompatibilityAppTile extends StatelessWidget {
       builder: (context, selected, _) {
         final provider = context.read<TunnelProvider>();
         return InkWell(
-          onTap: () =>
-              provider.setVpnBypassForPackage(app.packageName, !selected),
+          onTap: () => _toggleBypass(context, provider, !selected),
           borderRadius: BorderRadius.circular(14),
           child: AnimatedContainer(
             duration: AppTheme.motionFast,
@@ -396,8 +442,7 @@ class CompatibilityAppTile extends StatelessWidget {
                 const SizedBox(width: 10),
                 Switch.adaptive(
                   value: selected,
-                  onChanged: (value) =>
-                      provider.setVpnBypassForPackage(app.packageName, value),
+                  onChanged: (value) => _toggleBypass(context, provider, value),
                   activeThumbColor: AppTheme.primary,
                 ),
               ],

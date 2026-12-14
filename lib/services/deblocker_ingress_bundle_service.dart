@@ -1,7 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:http/http.dart' as http;
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter/foundation.dart';
 
 import '../models/deblocker_runtime_bundle.dart';
 import '../models/offline_deblock_profile.dart';
@@ -43,9 +47,13 @@ class DeblockerIngressBundleRefreshResult {
 
 class DeblockerIngressBundleService {
   static const int _bundledBundleVersion = 1;
-  static const int _bundledBundleTtlSeconds = 180 * 24 * 60 * 60;
-  static const String _bundledSeedCreatedAt = '2026-04-13T00:00:00Z';
+  // ttlSeconds = 0: локальная заглушка не «протухает» по дате, пока не настроен свой сервер,
+  // но при этом помечена как bootstrap seed (isBundleUsable == false).
+  static const int _bundledBundleTtlSeconds = 0;
+  static const int _defaultRemoteTtlSeconds = 7 * 24 * 60 * 60;
+  static const String _bundledSeedCreatedAt = '2026-01-01T00:00:00Z';
   static const int _maxRemotePayloadBytes = 256 * 1024;
+  static const int _maxRedirects = 3;
   static const Duration _controlPlaneTimeout = Duration(seconds: 10);
   static const String _controlPlaneUrl = String.fromEnvironment(
     'HEX_DEBLOCKER_CONTROL_URL',
@@ -55,14 +63,31 @@ class DeblockerIngressBundleService {
   );
 
   final DeblockerBundleIntegrityService _integrity;
+  final List<String>? _controlPlaneUrlsOverride;
+  final Map<String, SimplePublicKey>? _pinnedPublicKeysOverride;
+  final bool _allowPrivateAddresses;
 
   const DeblockerIngressBundleService({
     DeblockerBundleIntegrityService integrityService =
         const DeblockerBundleIntegrityService(),
-  }) : _integrity = integrityService;
+    @visibleForTesting List<String>? controlPlaneUrlsOverride,
+    @visibleForTesting Map<String, SimplePublicKey>? pinnedPublicKeysOverride,
+    @visibleForTesting bool allowPrivateAddresses = false,
+  })  : _integrity = integrityService,
+        _controlPlaneUrlsOverride = controlPlaneUrlsOverride,
+        _pinnedPublicKeysOverride = pinnedPublicKeysOverride,
+        _allowPrivateAddresses = allowPrivateAddresses;
 
   bool get hasConfiguredRemoteSources =>
       _configuredControlPlaneSources.isNotEmpty;
+
+  int get configuredServerCount => _configuredControlPlaneSources.length;
+
+  Map<String, SimplePublicKey> get _effectivePinnedKeys =>
+      _pinnedPublicKeysOverride ??
+      DeblockerBundleIntegrityService.parsePinnedPublicKeys();
+
+  bool get hasPinnedPublicKeys => _effectivePinnedKeys.isNotEmpty;
 
   DeblockerIngressConfig? selectIngressConfigFromPayload(
     Map<String, dynamic> payload, {
@@ -200,11 +225,16 @@ class DeblockerIngressBundleService {
         }
 
         if ((bundle.checksum?.trim().isEmpty ?? true) &&
-            payload.transportIntegrityVerified) {
+            payload.transportIntegrityVerified &&
+            !hasPinnedPublicKeys) {
           bundle = _integrity.attachIntegrityMetadata(bundle);
         }
 
-        final integrity = _integrity.validate(bundle);
+        final integrity = await _integrity.verifyCryptographic(
+          bundle,
+          trustedPublicKeys: _effectivePinnedKeys,
+          requireEd25519: hasPinnedPublicKeys,
+        );
         if (!isBundleUsable(bundle, integrity: integrity)) {
           lastFailure =
               '${source.name}:${_bundleFailureReason(bundle, integrity)}';
@@ -353,13 +383,14 @@ class DeblockerIngressBundleService {
   }
 
   List<_DeblockerIngressBundleSource> get _configuredControlPlaneSources {
-    final values = <String>[
-      _controlPlaneUrl,
-      ..._controlPlaneUrls
-          .split(RegExp(r'[\r\n,;]+'))
-          .map((value) => value.trim())
-          .where((value) => value.isNotEmpty),
-    ];
+    final values = _controlPlaneUrlsOverride ??
+        <String>[
+          _controlPlaneUrl,
+          ..._controlPlaneUrls
+              .split(RegExp(r'[\r\n,;]+'))
+              .map((value) => value.trim())
+              .where((value) => value.isNotEmpty),
+        ];
     final unique = <String>[];
     for (final value in values) {
       final trimmed = value.trim();
@@ -371,7 +402,7 @@ class DeblockerIngressBundleService {
     return List<_DeblockerIngressBundleSource>.generate(
       unique.length,
       (index) => _DeblockerIngressBundleSource(
-        name: 'configured_${index + 1}',
+        name: 'server_${index + 1}',
         url: unique[index],
       ),
       growable: false,
@@ -385,47 +416,128 @@ class DeblockerIngressBundleService {
     if (uri == null ||
         uri.scheme.toLowerCase() != 'https' ||
         uri.host.isEmpty) {
-      throw FormatException('control plane URL must be absolute HTTPS');
+      throw const FormatException('control plane URL must be absolute HTTPS');
     }
 
-    final response = await http.get(uri).timeout(_controlPlaneTimeout);
-    if (response.statusCode != 200) {
-      throw Exception('HTTP ${response.statusCode}');
-    }
-    if (response.bodyBytes.length > _maxRemotePayloadBytes) {
-      throw Exception(
-        'payload exceeds ${_maxRemotePayloadBytes ~/ 1024}KB limit',
-      );
-    }
-
+    final body = await _httpsGetBounded(uri, maxBytes: _maxRemotePayloadBytes);
     final transportIntegrityVerified =
-        await _verifyTransportIntegrity(uri, response.body);
+        await _verifyTransportIntegrity(uri, body);
     return _DeblockerRemoteBundlePayload(
-      body: response.body,
+      body: body,
       transportIntegrityVerified: transportIntegrityVerified,
     );
   }
 
   Future<bool> _verifyTransportIntegrity(Uri uri, String body) async {
     final shaUri = Uri.parse('${uri.toString()}.sha256');
-    final response = await http.get(shaUri).timeout(_controlPlaneTimeout);
-    if (response.statusCode == 404) {
-      return false;
-    }
-    if (response.statusCode != 200) {
-      throw Exception('sidecar HTTP ${response.statusCode}');
-    }
+    try {
+      final sidecarBody = await _httpsGetBoundedNullable(
+        shaUri,
+        maxBytes: 4096,
+        allowNotFound: true,
+      );
+      if (sidecarBody == null) return false;
 
-    final expected = _extractSha256(response.body);
-    if (expected == null) {
-      throw const FormatException('invalid .sha256 sidecar');
-    }
+      final expected = _extractSha256(sidecarBody);
+      if (expected == null) {
+        throw const FormatException('invalid .sha256 sidecar');
+      }
 
-    final actual = sha256.convert(utf8.encode(body)).toString();
-    if (actual != expected) {
-      throw Exception('sidecar checksum mismatch');
+      final actual = sha256.convert(utf8.encode(body)).toString();
+      if (actual != expected) {
+        throw Exception('sidecar checksum mismatch');
+      }
+      return true;
+    } on FormatException {
+      rethrow;
     }
-    return true;
+  }
+
+  Future<String> _httpsGetBounded(
+    Uri initialUri, {
+    required int maxBytes,
+  }) async {
+    final result = await _httpsGetBoundedNullable(
+      initialUri,
+      maxBytes: maxBytes,
+      allowNotFound: false,
+    );
+    return result!;
+  }
+
+  Future<String?> _httpsGetBoundedNullable(
+    Uri initialUri, {
+    required int maxBytes,
+    required bool allowNotFound,
+  }) async {
+    final client = HttpClient()
+      ..connectionTimeout = _controlPlaneTimeout
+      ..idleTimeout = const Duration(seconds: 8)
+      ..autoUncompress = true;
+
+    try {
+      var currentUri = initialUri;
+      for (var hop = 0; hop <= _maxRedirects; hop++) {
+        if (currentUri.scheme.toLowerCase() != 'https') {
+          throw const FormatException('control plane requires HTTPS');
+        }
+        if (!_allowPrivateAddresses) {
+          final literalIp = InternetAddress.tryParse(currentUri.host);
+          if (literalIp != null &&
+              (literalIp.isLoopback || literalIp.isLinkLocal)) {
+            throw const FormatException('control plane host cannot be loopback');
+          }
+        }
+
+        final request =
+            await client.getUrl(currentUri).timeout(_controlPlaneTimeout);
+        request.followRedirects = false;
+        request.headers.set(HttpHeaders.userAgentHeader, 'HexTunnel/2.1.0');
+        request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+
+        final response = await request.close().timeout(_controlPlaneTimeout);
+        if (response.isRedirect) {
+          final location = response.headers.value(HttpHeaders.locationHeader);
+          await response.drain<void>();
+          if (location == null || location.trim().isEmpty) {
+            throw const FormatException('empty redirect location');
+          }
+          final nextUri = currentUri.resolve(location.trim());
+          if (nextUri.scheme.toLowerCase() != 'https') {
+            throw const FormatException(
+              'blocked HTTPS-to-HTTP downgrade redirect',
+            );
+          }
+          currentUri = nextUri;
+          continue;
+        }
+
+        if (allowNotFound && response.statusCode == 404) {
+          await response.drain<void>();
+          return null;
+        }
+        if (response.statusCode != 200) {
+          await response.drain<void>();
+          throw HttpException('HTTP ${response.statusCode}', uri: currentUri);
+        }
+
+        final builder = BytesBuilder(copy: false);
+        var total = 0;
+        await for (final chunk in response.timeout(_controlPlaneTimeout)) {
+          total += chunk.length;
+          if (total > maxBytes) {
+            throw FormatException(
+              'payload exceeds ${maxBytes ~/ 1024}KB limit',
+            );
+          }
+          builder.add(chunk);
+        }
+        return utf8.decode(builder.takeBytes());
+      }
+      throw const FormatException('too many control plane redirects');
+    } finally {
+      client.close(force: true);
+    }
   }
 
   DeblockerRuntimeBundle _decodeRemoteBundle(
@@ -591,7 +703,7 @@ class DeblockerIngressBundleService {
       ttlSeconds: _intValue(payload['ttlSeconds']) ??
           _ttlFromExpiry(_stringValue(payload['expiresAt']), now) ??
           _ttlFromExpiry(_stringValue(payload['expiry']), now) ??
-          _bundledBundleTtlSeconds,
+          _defaultRemoteTtlSeconds,
       bundleVersion: _intValue(payload['bundleVersion']) ??
           _intValue(payload['version']) ??
           1,

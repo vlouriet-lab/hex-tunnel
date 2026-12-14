@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../l10n/app_strings.dart';
 import '../models/custom_key_source.dart';
@@ -7,6 +8,7 @@ import '../models/routing_mode.dart';
 import '../services/key_loader_service.dart';
 import '../theme/app_theme.dart';
 import '../providers/tunnel_provider.dart';
+import '../widgets/quick_import_sheet.dart';
 
 String _t(BuildContext context, String ru, String en) {
   return context.l10n.isRussian ? ru : en;
@@ -57,12 +59,33 @@ class _ServersScreenState extends State<ServersScreen>
       appBar: AppBar(
         title: Text(_t(context, 'Серверы', 'Servers')),
         backgroundColor: AppTheme.surface,
-        foregroundColor: Colors.white,
+        foregroundColor: AppTheme.textPrimary,
         elevation: 0,
+        actions: [
+          IconButton(
+            tooltip: _t(
+              context,
+              'Добавить подписку или ключ',
+              'Add subscription or key',
+            ),
+            icon: const Icon(
+              Icons.add_circle_outline_rounded,
+              color: AppTheme.primaryLight,
+            ),
+            onPressed: () async {
+              HapticFeedback.lightImpact();
+              final provider = context.read<TunnelProvider>();
+              final imported = await showQuickImportSheet(context, provider);
+              if (imported && mounted) {
+                _tabController.animateTo(1);
+              }
+            },
+          ),
+        ],
         bottom: TabBar(
           controller: _tabController,
-          indicatorColor: AppTheme.primary,
-          labelColor: AppTheme.primary,
+          indicatorColor: AppTheme.primaryLight,
+          labelColor: AppTheme.primaryLight,
           unselectedLabelColor: AppTheme.textSecondary,
           tabs: [
             Tab(text: _t(context, 'Авто', 'Auto')),
@@ -133,8 +156,16 @@ class _SearchBar extends StatelessWidget {
           filled: true,
           fillColor: AppTheme.background,
           border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(10),
-            borderSide: BorderSide.none,
+            borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+            borderSide: const BorderSide(color: AppTheme.border),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+            borderSide: const BorderSide(color: AppTheme.border),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+            borderSide: const BorderSide(color: AppTheme.primary, width: 1.4),
           ),
           isDense: true,
           contentPadding: const EdgeInsets.symmetric(vertical: 10),
@@ -233,6 +264,7 @@ class _AutoServersList extends StatelessWidget {
                   final countryKey = grouped.keys.elementAt(groupIdx);
                   final list = grouped[countryKey]!;
                   return _CountryGroup(
+                    key: ValueKey(countryKey),
                     countryKey: countryKey,
                     profiles: list,
                     activeRawUri: provider.activeProfile?.rawUri,
@@ -357,6 +389,7 @@ class _CountryGroup extends StatefulWidget {
   final ValueChanged<AutoProfile> onShowDetails;
 
   const _CountryGroup({
+    super.key,
     required this.countryKey,
     required this.profiles,
     required this.activeRawUri,
@@ -458,8 +491,8 @@ class _AutoServerTile extends StatelessWidget {
   Color get _latencyColor {
     if (profile.latencyMs < 0) return AppTheme.textSecondary;
     if (profile.latencyMs < 100) return AppTheme.connected;
-    if (profile.latencyMs < 300) return Colors.orange;
-    return Colors.redAccent;
+    if (profile.latencyMs < 300) return AppTheme.connecting;
+    return AppTheme.error;
   }
 
   @override
@@ -472,21 +505,21 @@ class _AutoServerTile extends StatelessWidget {
 
     return InkWell(
       onTap: onTap,
-      enableFeedback: false,
+      borderRadius: BorderRadius.circular(AppTheme.radiusMd),
       child: AnimatedContainer(
         duration: AppTheme.motionFast,
         curve: AppTheme.emphasizedCurve,
-        margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
         decoration: BoxDecoration(
           color: selected
-              ? AppTheme.primary.withValues(alpha: 0.15)
-              : AppTheme.surface.withValues(alpha: 0.85),
-          borderRadius: BorderRadius.circular(10),
+              ? AppTheme.primary.withValues(alpha: 0.16)
+              : AppTheme.surface.withValues(alpha: 0.9),
+          borderRadius: BorderRadius.circular(AppTheme.radiusMd),
           border: Border.all(
             color: selected
                 ? AppTheme.primary
-                : AppTheme.primary.withValues(alpha: 0.12),
+                : AppTheme.border,
             width: selected ? 1.5 : 1,
           ),
         ),
@@ -515,7 +548,7 @@ class _AutoServerTile extends StatelessWidget {
                       ),
                       Text(
                         '${profile.profile.server}:${profile.profile.port}',
-                        style: const TextStyle(
+                        style: AppTheme.monoStyle.copyWith(
                           color: AppTheme.textSecondary,
                           fontSize: 11,
                         ),
@@ -534,7 +567,7 @@ class _AutoServerTile extends StatelessWidget {
                       if (profile.latencyMs > 0)
                         Text(
                           '${profile.latencyMs} ${_t(context, 'мс', 'ms')}',
-                          style: TextStyle(
+                          style: AppTheme.tabularStyle.copyWith(
                             color: _latencyColor,
                             fontSize: 11,
                             fontWeight: FontWeight.w600,
@@ -634,14 +667,18 @@ class _ManualServersList extends StatelessWidget {
                 .whereType<CustomSourceProfilesGroup>()
                 .toList(growable: false);
 
-        if (all.isEmpty && filteredGroups.isEmpty) {
+        if (all.isEmpty && sourceGroups.isEmpty) {
           return _EmptyState(
             icon: Icons.add_circle_outline,
             message:
                 _t(context, 'Нет добавленных серверов', 'No servers added'),
-            hint: _t(context, 'Добавьте URI-ключ прямо в разделе Мои',
-                'Add a URI key in the My tab'),
-            action: _t(context, 'Добавить ключ', 'Add key'),
+            hint: _t(
+              context,
+              'Добавьте ключ или ссылку подписки (Happ / https:// / sub://)',
+              'Add a key or subscription link (Happ / https:// / sub://)',
+            ),
+            action: _t(context, 'Добавить ключ или подписку',
+                'Add key or subscription'),
             onAction: () => _showAddManualKeySheet(context, provider),
           );
         }
@@ -670,7 +707,13 @@ class _ManualServersList extends StatelessWidget {
                 child: ElevatedButton.icon(
                   onPressed: () => _showAddManualKeySheet(context, provider),
                   icon: const Icon(Icons.add_rounded, size: 18),
-                  label: Text(_t(context, 'Добавить ключ', 'Add key')),
+                  label: Text(
+                    _t(
+                      context,
+                      'Добавить ключ или подписку',
+                      'Add key or subscription',
+                    ),
+                  ),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: AppTheme.primary,
                     foregroundColor: Colors.white,
@@ -690,6 +733,20 @@ class _ManualServersList extends StatelessWidget {
                     _ManualSourcesGroupList(
                       groups: filteredGroups,
                       activeRawUri: provider.activeProfile?.rawUri,
+                      isRefreshing: provider.isRefreshingCustomSource,
+                      onRefreshSource: (sourceId) async {
+                        final res =
+                            await provider.refreshCustomKeySource(sourceId);
+                        if (!context.mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(res.message),
+                            backgroundColor:
+                                res.ok ? AppTheme.connected : Colors.redAccent,
+                            duration: const Duration(seconds: 2),
+                          ),
+                        );
+                      },
                       onSelect: (profile) {
                         provider.selectManualProfile(profile);
                         Navigator.of(context).maybePop();
@@ -699,8 +756,7 @@ class _ManualServersList extends StatelessWidget {
                     ),
                   ...filtered.map((p) {
                     final selected =
-                        provider.activeProfile?.server == p.server &&
-                            provider.activeProfile?.port == p.port;
+                        provider.activeProfile?.rawUri == p.rawUri;
                     return _ManualServerTile(
                       profile: p,
                       selected: selected,
@@ -712,7 +768,11 @@ class _ManualServersList extends StatelessWidget {
                         provider.selectManualProfile(p);
                         Navigator.of(context).maybePop();
                       },
-                      onDelete: () => provider.removeManualProfile(p),
+                      onDelete: () => _confirmDeleteManualProfile(
+                        context,
+                        provider,
+                        p,
+                      ),
                       onShowDetails: () => _showKeyDetailsSheet(context, p),
                     );
                   }),
@@ -729,12 +789,16 @@ class _ManualServersList extends StatelessWidget {
 class _ManualSourcesGroupList extends StatelessWidget {
   final List<CustomSourceProfilesGroup> groups;
   final String? activeRawUri;
+  final bool Function(String sourceId) isRefreshing;
+  final ValueChanged<String> onRefreshSource;
   final ValueChanged<ProxyProfile> onSelect;
   final ValueChanged<ProxyProfile> onShowDetails;
 
   const _ManualSourcesGroupList({
     required this.groups,
     required this.activeRawUri,
+    required this.isRefreshing,
+    required this.onRefreshSource,
     required this.onSelect,
     required this.onShowDetails,
   });
@@ -749,12 +813,13 @@ class _ManualSourcesGroupList extends StatelessWidget {
         border: Border.all(color: AppTheme.primary.withValues(alpha: 0.18)),
       ),
       child: ExpansionTile(
+        initiallyExpanded: true,
         tilePadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
         childrenPadding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
         iconColor: AppTheme.primary,
         collapsedIconColor: AppTheme.textSecondary,
         title: Text(
-          _t(context, 'Мои источники', 'My Sources'),
+          _t(context, 'Подписки и источники', 'Subscriptions & Sources'),
           style: const TextStyle(
             color: Colors.white,
             fontSize: 13,
@@ -775,8 +840,11 @@ class _ManualSourcesGroupList extends StatelessWidget {
         children: groups
             .map(
               (group) => _CustomSourceGroupTile(
+                key: ValueKey(group.source.id),
                 group: group,
                 activeRawUri: activeRawUri,
+                refreshing: isRefreshing(group.source.id),
+                onRefresh: () => onRefreshSource(group.source.id),
                 onSelect: onSelect,
                 onShowDetails: onShowDetails,
               ),
@@ -790,12 +858,17 @@ class _ManualSourcesGroupList extends StatelessWidget {
 class _CustomSourceGroupTile extends StatefulWidget {
   final CustomSourceProfilesGroup group;
   final String? activeRawUri;
+  final bool refreshing;
+  final VoidCallback onRefresh;
   final ValueChanged<ProxyProfile> onSelect;
   final ValueChanged<ProxyProfile> onShowDetails;
 
   const _CustomSourceGroupTile({
+    super.key,
     required this.group,
     required this.activeRawUri,
+    required this.refreshing,
+    required this.onRefresh,
     required this.onSelect,
     required this.onShowDetails,
   });
@@ -807,12 +880,34 @@ class _CustomSourceGroupTile extends StatefulWidget {
 class _CustomSourceGroupTileState extends State<_CustomSourceGroupTile> {
   bool _expanded = false;
 
+  String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    double val = bytes / 1024.0;
+    var idx = 0;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+    }
+    return '${val.toStringAsFixed(val >= 100 ? 0 : 1)} ${units[idx]}';
+  }
+
   @override
   Widget build(BuildContext context) {
     final source = widget.group.source;
     final count = widget.group.profiles.length;
     final hasError = widget.group.errorMessage != null &&
         widget.group.errorMessage!.trim().isNotEmpty;
+    final exp = source.expireDateUtc?.toLocal();
+    final metaParts = <String>[
+      hasError
+          ? _t(context, 'Ошибка загрузки', 'Load error')
+          : _t(context, 'Ключей: $count', 'Keys: $count'),
+      if (source.hasTrafficLimit)
+        '${_formatBytes(source.usedBytes)} / ${_formatBytes(source.totalBytes!)}',
+      if (exp != null)
+        '${_t(context, 'до', 'until')} ${exp.day.toString().padLeft(2, '0')}.${exp.month.toString().padLeft(2, '0')}.${exp.year}',
+    ];
 
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
@@ -820,7 +915,7 @@ class _CustomSourceGroupTileState extends State<_CustomSourceGroupTile> {
         color: AppTheme.background.withValues(alpha: 0.45),
         borderRadius: BorderRadius.circular(8),
         border: Border.all(
-          color: hasError
+          color: hasError || source.isExpired
               ? Colors.redAccent.withValues(alpha: 0.55)
               : AppTheme.border,
         ),
@@ -836,31 +931,76 @@ class _CustomSourceGroupTileState extends State<_CustomSourceGroupTile> {
                   : source.type == CustomSourceType.subscription
                       ? Icons.rss_feed_rounded
                       : Icons.description_outlined,
-              color: AppTheme.primary,
+              color: source.isExpired ? Colors.redAccent : AppTheme.primary,
               size: 18,
             ),
             title: Text(
-              source.name,
+              source.displayTitle,
               style: const TextStyle(color: Colors.white, fontSize: 12),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
             subtitle: Text(
-              hasError
-                  ? _t(context, 'Ошибка загрузки', 'Load error')
-                  : _t(context, 'Ключей: $count', 'Keys: $count'),
+              metaParts.join(' • '),
               style: TextStyle(
-                color: hasError ? Colors.redAccent : AppTheme.textSecondary,
+                color: hasError || source.isExpired
+                    ? Colors.redAccent
+                    : AppTheme.textSecondary,
                 fontSize: 11,
               ),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
             ),
-            trailing: Icon(
-              _expanded ? Icons.expand_less : Icons.expand_more,
-              color: AppTheme.textSecondary,
-              size: 18,
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (widget.refreshing)
+                  const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: AppTheme.primary,
+                    ),
+                  )
+                else
+                  IconButton(
+                    icon: const Icon(
+                      Icons.refresh_rounded,
+                      size: 17,
+                      color: AppTheme.primary,
+                    ),
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints(minWidth: 28, minHeight: 28),
+                    onPressed: widget.onRefresh,
+                  ),
+                Icon(
+                  _expanded ? Icons.expand_less : Icons.expand_more,
+                  color: AppTheme.textSecondary,
+                  size: 18,
+                ),
+              ],
             ),
             onTap: () => setState(() => _expanded = !_expanded),
           ),
+          if (source.trafficUsageFraction != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: LinearProgressIndicator(
+                  value: source.trafficUsageFraction,
+                  minHeight: 4,
+                  backgroundColor: AppTheme.surfaceVariant,
+                  valueColor: AlwaysStoppedAnimation<Color>(
+                    source.trafficUsageFraction! > 0.9
+                        ? Colors.redAccent
+                        : AppTheme.primary,
+                  ),
+                ),
+              ),
+            ),
           if (hasError)
             Padding(
               padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
@@ -888,122 +1028,49 @@ class _CustomSourceGroupTileState extends State<_CustomSourceGroupTile> {
   }
 }
 
+Future<void> _confirmDeleteManualProfile(
+  BuildContext context,
+  TunnelProvider provider,
+  ProxyProfile profile,
+) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dialogCtx) => AlertDialog(
+      backgroundColor: AppTheme.surface,
+      title: Text(
+        _t(context, 'Удалить ключ?', 'Delete key?'),
+        style: const TextStyle(color: Colors.white),
+      ),
+      content: Text(
+        profile.displayName,
+        style: const TextStyle(color: AppTheme.textSecondary, fontSize: 13),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(dialogCtx).pop(false),
+          child: Text(_t(context, 'Отмена', 'Cancel')),
+        ),
+        ElevatedButton(
+          onPressed: () => Navigator.of(dialogCtx).pop(true),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.redAccent,
+            foregroundColor: Colors.white,
+          ),
+          child: Text(_t(context, 'Удалить', 'Delete')),
+        ),
+      ],
+    ),
+  );
+  if (confirmed == true) {
+    provider.removeManualProfile(profile);
+  }
+}
+
 Future<void> _showAddManualKeySheet(
   BuildContext context,
   TunnelProvider provider,
-) {
-  final controller = TextEditingController();
-  String errorText = '';
-
-  return showModalBottomSheet<void>(
-    context: context,
-    isScrollControlled: true,
-    backgroundColor: AppTheme.surface,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-    ),
-    builder: (sheetContext) {
-      return StatefulBuilder(
-        builder: (context, setSheetState) {
-          final bottom = MediaQuery.of(context).viewInsets.bottom;
-          return SafeArea(
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(16, 14, 16, 14 + bottom),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    _t(context, 'Добавить свой ключ', 'Add your key'),
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: controller,
-                    style: const TextStyle(color: Colors.white, fontSize: 13),
-                    minLines: 1,
-                    maxLines: 3,
-                    decoration: InputDecoration(
-                      hintText: _t(
-                        context,
-                        'vless://... или ss://... или trojan://...',
-                        'vless://... or ss://... or trojan://...',
-                      ),
-                      hintStyle: const TextStyle(
-                        color: AppTheme.textSecondary,
-                        fontSize: 12,
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: BorderSide(
-                          color: errorText.isNotEmpty
-                              ? Colors.redAccent
-                              : AppTheme.primary.withValues(alpha: 0.35),
-                        ),
-                      ),
-                    ),
-                    onChanged: (_) {
-                      if (errorText.isNotEmpty) {
-                        setSheetState(() => errorText = '');
-                      }
-                    },
-                  ),
-                  if (errorText.isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      errorText,
-                      style: const TextStyle(
-                        color: Colors.redAccent,
-                        fontSize: 11,
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: ElevatedButton.icon(
-                      onPressed: () {
-                        final uri = controller.text.trim();
-                        final error = provider.addManualProfile(uri);
-                        if (error != null) {
-                          setSheetState(() => errorText = error);
-                          return;
-                        }
-                        Navigator.of(sheetContext).pop();
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              _t(context, 'Профиль добавлен', 'Profile added'),
-                            ),
-                            backgroundColor: AppTheme.connected,
-                            duration: Duration(seconds: 2),
-                          ),
-                        );
-                      },
-                      icon: const Icon(Icons.check_rounded, size: 18),
-                      label: Text(_t(context, 'Добавить', 'Add')),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppTheme.primary,
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(vertical: 10),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
-      );
-    },
-  ).whenComplete(controller.dispose);
+) async {
+  await showQuickImportSheet(context, provider);
 }
 
 // ── Manual server tile ─────────────────────────────────────────────────────
@@ -1031,22 +1098,19 @@ class _ManualServerTile extends StatelessWidget {
   Widget build(BuildContext context) {
     return InkWell(
       onTap: onTap,
-      enableFeedback: false,
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: BorderRadius.circular(AppTheme.radiusMd),
       child: AnimatedContainer(
         duration: AppTheme.motionFast,
         curve: AppTheme.emphasizedCurve,
-        margin: const EdgeInsets.only(bottom: 6),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        margin: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
         decoration: BoxDecoration(
           color: selected
-              ? AppTheme.primary.withValues(alpha: 0.15)
-              : AppTheme.surface.withValues(alpha: 0.85),
-          borderRadius: BorderRadius.circular(10),
+              ? AppTheme.primary.withValues(alpha: 0.16)
+              : AppTheme.surface.withValues(alpha: 0.9),
+          borderRadius: BorderRadius.circular(AppTheme.radiusMd),
           border: Border.all(
-            color: selected
-                ? AppTheme.primary
-                : AppTheme.primary.withValues(alpha: 0.12),
+            color: selected ? AppTheme.primary : AppTheme.border,
             width: selected ? 1.5 : 1,
           ),
         ),
@@ -1077,8 +1141,10 @@ class _ManualServerTile extends StatelessWidget {
                       ),
                       Text(
                         '${profile.server}:${profile.port}',
-                        style: const TextStyle(
-                            color: AppTheme.textSecondary, fontSize: 11),
+                        style: AppTheme.monoStyle.copyWith(
+                          color: AppTheme.textSecondary,
+                          fontSize: 11,
+                        ),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
@@ -1168,35 +1234,58 @@ class _KeyDetailsSheet extends StatelessWidget {
       MapEntry(ru ? 'Протокол' : 'Protocol', profile.protocolLabel),
       MapEntry(ru ? 'Сервер' : 'Server', profile.server),
       MapEntry(ru ? 'Порт' : 'Port', profile.port.toString()),
-      MapEntry(ru ? 'Транспорт' : 'Transport', profile.transport),
-      MapEntry('Path/Prefix', profile.wsPath.isNotEmpty ? profile.wsPath : '/'),
-      MapEntry(
-          'Host',
-          profile.wsHost.isNotEmpty
-              ? profile.wsHost
-              : (ru ? 'не указан' : 'not set')),
-      MapEntry(
-          'TLS',
-          profile.tls
-              ? (ru ? 'включен' : 'enabled')
-              : (ru ? 'выключен' : 'disabled')),
-      MapEntry(
-          'SNI',
-          profile.sni.isNotEmpty
-              ? profile.sni
-              : (ru ? 'не указан' : 'not set')),
-      MapEntry(
-          'ALPN',
-          profile.alpn.isNotEmpty
-              ? profile.alpn
-              : (ru ? 'не указан' : 'not set')),
-      MapEntry('Reality',
-          profile.reality ? (ru ? 'да' : 'yes') : (ru ? 'нет' : 'no')),
-      MapEntry('Fingerprint', profile.fingerprint),
+      if (profile.isEndpointProtocol) ...[
+        MapEntry('MTU', profile.wgMtu.toString()),
+        MapEntry(
+          ru ? 'Адреса' : 'Addresses',
+          profile.wgLocalAddresses.isNotEmpty
+              ? profile.wgLocalAddresses
+              : '10.0.0.2/32',
+        ),
+        if (profile.protocol == 'awg')
+          MapEntry(
+            'AWG Jc/S1/S2',
+            '${profile.wgJunkPacketCount} / ${profile.wgInitPacketJunkSize} / ${profile.wgResponsePacketJunkSize}',
+          ),
+      ] else ...[
+        MapEntry(ru ? 'Транспорт' : 'Transport', profile.transport),
+        MapEntry(
+            'Path/Prefix', profile.wsPath.isNotEmpty ? profile.wsPath : '/'),
+        MapEntry(
+            'Host',
+            profile.wsHost.isNotEmpty
+                ? profile.wsHost
+                : (ru ? 'не указан' : 'not set')),
+        MapEntry(
+            'TLS',
+            profile.tls
+                ? (ru ? 'включен' : 'enabled')
+                : (ru ? 'выключен' : 'disabled')),
+        MapEntry(
+            'SNI',
+            profile.sni.isNotEmpty
+                ? profile.sni
+                : (ru ? 'не указан' : 'not set')),
+        MapEntry(
+            'ALPN',
+            profile.alpn.isNotEmpty
+                ? profile.alpn
+                : (ru ? 'не указан' : 'not set')),
+        MapEntry('Reality',
+            profile.reality ? (ru ? 'да' : 'yes') : (ru ? 'нет' : 'no')),
+        MapEntry('Fingerprint', profile.fingerprint),
+      ],
+      if (profile.isInsecureTransport)
+        MapEntry(
+          ru ? 'Предупреждение' : 'Warning',
+          ru
+              ? 'Ослабленная защита (отключена проверка сертификата или нет TLS)'
+              : 'Weak transport security (certificate check disabled or no TLS)',
+        ),
     ];
 
     return SafeArea(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1204,7 +1293,7 @@ class _KeyDetailsSheet extends StatelessWidget {
           children: [
             Text(
               _t(context, 'Сведения о ключе', 'Key details'),
-              style: TextStyle(
+              style: const TextStyle(
                 color: Colors.white,
                 fontSize: 16,
                 fontWeight: FontWeight.w700,
@@ -1234,8 +1323,12 @@ class _KeyDetailsSheet extends StatelessWidget {
                       flex: 6,
                       child: Text(
                         row.value,
-                        style:
-                            const TextStyle(color: Colors.white, fontSize: 12),
+                        style: TextStyle(
+                          color: row.key == (ru ? 'Предупреждение' : 'Warning')
+                              ? Colors.orangeAccent
+                              : Colors.white,
+                          fontSize: 12,
+                        ),
                       ),
                     ),
                   ],
@@ -1255,24 +1348,9 @@ class _ProtocolBadge extends StatelessWidget {
   final String protocol;
   const _ProtocolBadge({required this.protocol});
 
-  Color get _color {
-    switch (protocol.toLowerCase()) {
-      case 'vless':
-        return const Color(0xFF7C3AED);
-      case 'ss':
-      case 'shadowsocks':
-        return const Color(0xFF0EA5E9);
-      case 'trojan':
-        return const Color(0xFF10B981);
-      case 'tuic':
-        return const Color(0xFFF59E0B);
-      default:
-        return AppTheme.textSecondary;
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
+    final color = AppTheme.protocolColor(protocol);
     final label = protocol.length > 4
         ? protocol.substring(0, 4).toUpperCase()
         : protocol.toUpperCase();
@@ -1280,15 +1358,18 @@ class _ProtocolBadge extends StatelessWidget {
       width: 36,
       height: 36,
       decoration: BoxDecoration(
-        color: _color.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: _color.withValues(alpha: 0.3)),
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(AppTheme.radiusSm),
+        border: Border.all(color: color.withValues(alpha: 0.32)),
       ),
       child: Center(
         child: Text(
           label,
           style: TextStyle(
-              color: _color, fontSize: 9, fontWeight: FontWeight.bold),
+            color: color,
+            fontSize: 9,
+            fontWeight: FontWeight.w700,
+          ),
         ),
       ),
     );

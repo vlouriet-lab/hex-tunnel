@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 
 /// Фоновый виджет с анимированными геометрическими контурами гексагонов.
-/// Вдохновлён стилем SOTA Segment и расширения Red Shield VPN.
+/// Приостанавливает анимацию в фоне и уважает системный флаг disableAnimations.
 class HexBackground extends StatefulWidget {
   final Widget child;
 
@@ -14,20 +14,48 @@ class HexBackground extends StatefulWidget {
 }
 
 class _HexBackgroundState extends State<HexBackground>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final AnimationController _controller;
+  bool _appResumed = true;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _controller = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 12),
-    )..repeat();
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncAnimationState();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appResumed = state == AppLifecycleState.resumed;
+    _syncAnimationState();
+  }
+
+  void _syncAnimationState() {
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    if (_appResumed && !disableAnimations) {
+      if (!_controller.isAnimating) {
+        _controller.repeat();
+      }
+    } else {
+      if (_controller.isAnimating) {
+        _controller.stop();
+      }
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _controller.dispose();
     super.dispose();
   }
@@ -92,18 +120,22 @@ class _HexGridPainter extends CustomPainter {
 
   _HexGridPainter(this.phase);
 
-  // Статический кэш геометрии — пересчитывается только при смене размера экрана.
-  // Исключает создание сотен Path-объектов каждый кадр (было ~750+ аллокаций/кадр).
   static Size? _cachedSize;
   static List<_HexCell> _cachedCells = [];
 
   static void _rebuildCache(Size size) {
+    if (size.width <= 0 || size.height <= 0) {
+      _cachedCells = const [];
+      _cachedSize = size;
+      return;
+    }
+
     const double hexRadius = 40.0;
     final double hexW = sqrt(3) * hexRadius;
     const double hexH = 2 * hexRadius;
     final double colStep = hexW;
     const double rowStep = hexH * 0.75;
-    final double maxDist = size.width * 0.9;
+    final double maxDist = max(1.0, size.width * 0.9);
 
     final int cols = (size.width / colStep).ceil() + 2;
     final int rows = (size.height / rowStep).ceil() + 2;
@@ -142,7 +174,8 @@ class _HexGridPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    // Пересчитываем геометрию только если изменился размер экрана.
+    if (size.width <= 0 || size.height <= 0) return;
+
     if (_cachedSize != size) {
       _rebuildCache(size);
     }
@@ -151,8 +184,6 @@ class _HexGridPainter extends CustomPainter {
       ..style = PaintingStyle.stroke
       ..strokeWidth = 0.8;
 
-    // Per-frame работа: только арифметика + один sin на ячейку.
-    // Никаких Path-аллокаций и тригонометрии для координат.
     for (final cell in _cachedCells) {
       final double pulse =
           (sin((phase * 2 * pi) - (cell.normDist * 3)) + 1) / 2;

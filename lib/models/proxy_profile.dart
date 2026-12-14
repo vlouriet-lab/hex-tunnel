@@ -131,6 +131,26 @@ class ProxyProfile {
     this.isValid = false,
   });
 
+  /// Является ли протокол sing-box endpoint (WireGuard / AmneziaWG).
+  bool get isEndpointProtocol => protocol == 'wireguard' || protocol == 'awg';
+
+  /// Является ли транспорт небезопасным (отключена проверка сертификата или открытый трафик).
+  bool get isInsecureTransport {
+    if (insecure) return true;
+    switch (protocol) {
+      case 'socks':
+        return true;
+      case 'http':
+        return !tls;
+      case 'vless':
+        return !tls && !reality;
+      case 'vmess':
+        return !tls && security.trim().toLowerCase() == 'none';
+      default:
+        return false;
+    }
+  }
+
   /// Краткое описание для отображения в UI
   String get displayName {
     if (name.isNotEmpty) return name;

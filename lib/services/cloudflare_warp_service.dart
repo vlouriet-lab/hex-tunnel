@@ -20,6 +20,10 @@ class CloudflareWarpService {
       : _client = client ?? IOClient(_buildHttpClient()),
         _x25519 = x25519 ?? X25519();
 
+  void close() {
+    _client.close();
+  }
+
   static HttpClient _buildHttpClient() {
     final client = HttpClient();
     client.userAgent = _userAgent;
@@ -32,7 +36,7 @@ class CloudflareWarpService {
 
   Future<OfflineDeblockSettings> provisionSettings(
     OfflineDeblockSettings baseSettings, {
-    String deviceModel = 'Hex Decensor',
+    String deviceModel = 'Hex Tunnel',
   }) async {
     final keyPair = await _x25519.newKeyPair();
     final publicKey = await keyPair.extractPublicKey();

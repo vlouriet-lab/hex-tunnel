@@ -1,6 +1,7 @@
-﻿package com.sota.hexdecensor
+package com.sota.hexdecensor
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -9,7 +10,7 @@ import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.util.Log
 import io.nekohasekai.libbox.CommandServer
 import io.nekohasekai.libbox.CommandServerHandler
@@ -28,16 +29,11 @@ import io.nekohasekai.libbox.SystemProxyStatus
 import io.nekohasekai.libbox.TunOptions
 import io.nekohasekai.libbox.WIFIState
 import org.json.JSONObject
+import java.io.File
 import java.net.NetworkInterface as JavaNetworkInterface
 
 /**
  * SingBoxController — wraps the sing-box libbox CommandServer lifecycle.
- *
- * Flow:
- *  1. Libbox.setup() — initialize working paths
- *  2. CommandServer(handler, platformInterface).start() — start gRPC control server
- *  3. commandServer.startOrReloadService(configJson, overrideOptions) — launch VPN
- *  4. commandServer.closeService() / commandServer.close() — stop VPN
  */
 class SingBoxController(
     private val vpnService: VpnService,
@@ -49,7 +45,7 @@ class SingBoxController(
         STOPPED,
         STARTING,
         RUNNING,
-        STOPPING
+        STOPPING,
     }
 
     companion object {
@@ -90,6 +86,7 @@ class SingBoxController(
     }
 
     private var commandServer: CommandServer? = null
+    private var platformInterface: HexPlatformInterface? = null
     private val lifecycleLock = Any()
     @Volatile
     private var state = ServiceState.STOPPED
@@ -107,17 +104,19 @@ class SingBoxController(
         try {
             ensureLibboxSetup()
 
-            val patchedConfig = injectLogOutput(configJson)
+            val patchedConfig = configureLogOutput(configJson)
 
             val platform = HexPlatformInterface(
                 vpnService,
                 tunFd,
                 onUnderlyingNetworkChanged,
             )
+            platformInterface = platform
             val handler = HexCommandServerHandler()
-            commandServer = CommandServer(handler, platform)
-            commandServer!!.start()
-            commandServer!!.startOrReloadService(patchedConfig, OverrideOptions())
+            val server = CommandServer(handler, platform)
+            commandServer = server
+            server.start()
+            server.startOrReloadService(patchedConfig, OverrideOptions())
 
             synchronized(lifecycleLock) {
                 state = ServiceState.RUNNING
@@ -125,6 +124,12 @@ class SingBoxController(
             Log.i(TAG, "sing-box service started")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start sing-box", e)
+            // Always tear down partially initialized server to prevent resource leaks.
+            try { commandServer?.closeService() } catch (_: Exception) {}
+            try { commandServer?.close() } catch (_: Exception) {}
+            commandServer = null
+            try { platformInterface?.shutdown() } catch (_: Exception) {}
+            platformInterface = null
             synchronized(lifecycleLock) {
                 state = ServiceState.STOPPED
             }
@@ -148,6 +153,8 @@ class SingBoxController(
             Log.w(TAG, "Error closing sing-box", e)
         } finally {
             commandServer = null
+            try { platformInterface?.shutdown() } catch (_: Exception) {}
+            platformInterface = null
             synchronized(lifecycleLock) {
                 state = ServiceState.STOPPED
             }
@@ -157,17 +164,48 @@ class SingBoxController(
 
     fun isRunning(): Boolean = state == ServiceState.RUNNING
 
-    private fun injectLogOutput(configJson: String): String {
+    /**
+     * In debug builds, writes sing-box logs to filesDir/singbox/box.log (truncated
+     * if oversized). In release builds, disables disk log persistence completely
+     * and deletes any legacy box.log file so connection metadata is not stored on disk.
+     */
+    private fun configureLogOutput(configJson: String): String {
+        val isDebuggable = (vpnService.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val logFile = File(vpnService.filesDir, "singbox/box.log")
+
+        if (!isDebuggable) {
+            try {
+                if (logFile.exists()) {
+                    logFile.delete()
+                }
+            } catch (_: Exception) {
+            }
+            return try {
+                val json = JSONObject(configJson)
+                val log = json.optJSONObject("log") ?: JSONObject()
+                log.remove("output")
+                log.put("disabled", true)
+                json.put("log", log)
+                json.toString()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to disable release log output", e)
+                configJson
+            }
+        }
+
         return try {
+            // Keep debug log file bounded (< 2 MB)
+            if (logFile.exists() && logFile.length() > 2 * 1024 * 1024) {
+                logFile.delete()
+            }
             val json = JSONObject(configJson)
             val log = json.optJSONObject("log") ?: JSONObject()
-            val logFile = vpnService.filesDir.absolutePath + "/singbox/box.log"
-            log.put("output", logFile)
+            log.put("output", logFile.absolutePath)
             json.put("log", log)
-            Log.i(TAG, "sing-box log output: $logFile")
+            Log.i(TAG, "sing-box debug log output: ${logFile.absolutePath}")
             json.toString()
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to inject log output path", e)
+            Log.w(TAG, "Failed to inject debug log output path", e)
             configJson
         }
     }
@@ -188,11 +226,12 @@ class HexPlatformInterface(
     private val connectivityManager =
         vpnService.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
+    private val monitorLock = Any()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-
-    // Debounce rapid interface updates to prevent connection-breaking flapping
-    private val debounceHandler = Handler(Looper.getMainLooper())
+    private var monitorThread: HandlerThread? = null
+    private var debounceHandler: Handler? = null
     private var pendingUpdate: Runnable? = null
+
     private companion object {
         const val DEBOUNCE_MS = 300L
     }
@@ -204,7 +243,7 @@ class HexPlatformInterface(
     }
 
     override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
-    override fun useProcFS(): Boolean = true
+    override fun useProcFS(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
     override fun underNetworkExtension(): Boolean = false
     override fun includeAllNetworks(): Boolean = false
     override fun localDNSTransport(): LocalDNSTransport? = null
@@ -224,7 +263,6 @@ class HexPlatformInterface(
             val javaInterfaces = JavaNetworkInterface.getNetworkInterfaces()
             if (javaInterfaces != null) {
                 for (javaIf in javaInterfaces) {
-                    // Skip VPN TUN and dummy interfaces to avoid recursion
                     val name = javaIf.name ?: continue
                     if (name.startsWith("tun") || name.startsWith("dummy")) continue
 
@@ -235,21 +273,17 @@ class HexPlatformInterface(
                     libboxIf.metered = false
                     libboxIf.dnsServer = EmptyStringIterator()
 
-                    // Map Java NetworkInterface flags to Go net.Flags
-                    // Go constants: FlagUp=1, FlagBroadcast=2, FlagLoopback=4, FlagPointToPoint=8, FlagMulticast=16
                     var goFlags = 0
                     try {
                         if (javaIf.isUp) goFlags = goFlags or 1
                         if (javaIf.isLoopback) goFlags = goFlags or 4
                         if (javaIf.isPointToPoint) goFlags = goFlags or 8
                         if (javaIf.supportsMulticast()) goFlags = goFlags or 16
-                        // Broadcast: not directly queryable; set for non-loopback UP interfaces
                         if (javaIf.isUp && !javaIf.isLoopback && !javaIf.isPointToPoint) goFlags = goFlags or 2
                     } catch (_: Exception) {
-                        goFlags = 1 // assume UP
+                        goFlags = 1
                     }
                     libboxIf.flags = goFlags
-                    // Map interface name to sing-box type: WiFi=0, Cellular=1, Ethernet=2, Other=3
                     libboxIf.type = when {
                         name.startsWith("wlan") -> 0
                         name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("pdp") || name.startsWith("seth") -> 1
@@ -260,7 +294,6 @@ class HexPlatformInterface(
                     val addrs = mutableListOf<String>()
                     for (addr in javaIf.interfaceAddresses) {
                         val hostAddr = addr.address?.hostAddress ?: continue
-                        // Strip IPv6 scope ID (%wlan0 etc.) — libbox Go parser can't handle it
                         val cleanAddr = hostAddr.substringBefore('%')
                         addrs.add("$cleanAddr/${addr.networkPrefixLength}")
                     }
@@ -271,41 +304,44 @@ class HexPlatformInterface(
         } catch (e: Exception) {
             Log.w("SingBox", "Failed to enumerate network interfaces", e)
         }
-        Log.d("SingBox", "getInterfaces: ${interfaces.map { it.name }}")
         return ListNetworkInterfaceIterator(interfaces)
     }
 
     override fun findConnectionOwner(
         ipProtocol: Int, sourceAddress: String, sourcePort: Int,
-        destinationAddress: String, destinationPort: Int
+        destinationAddress: String, destinationPort: Int,
     ): ConnectionOwner {
         throw Exception("findConnectionOwner not supported")
     }
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         Log.i("SingBox", "startDefaultInterfaceMonitor")
+        synchronized(monitorLock) {
+            if (monitorThread == null) {
+                val thread = HandlerThread("HexInterfaceMonitor").apply { start() }
+                monitorThread = thread
+                debounceHandler = Handler(thread.looper)
+            }
+        }
 
-        // Find the current default non-VPN network and report it immediately
-        notifyCurrentDefaultInterface(listener)
+        // Report initial interface on the background monitor thread
+        debouncedPickBestInterface(listener, delayMs = 0L)
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                Log.d("SingBox", "Network available: $network")
-                debouncedPickBestInterface(listener)
+                debouncedPickBestInterface(listener, delayMs = DEBOUNCE_MS)
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                Log.d("SingBox", "Link properties changed: ${linkProperties.interfaceName}")
-                debouncedPickBestInterface(listener)
+                debouncedPickBestInterface(listener, delayMs = DEBOUNCE_MS)
             }
 
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-                debouncedPickBestInterface(listener)
+                debouncedPickBestInterface(listener, delayMs = DEBOUNCE_MS)
             }
 
             override fun onLost(network: Network) {
-                Log.d("SingBox", "Network lost: $network")
-                debouncedPickBestInterface(listener)
+                debouncedPickBestInterface(listener, delayMs = DEBOUNCE_MS)
             }
         }
 
@@ -315,8 +351,10 @@ class HexPlatformInterface(
             .build()
 
         try {
-            connectivityManager.registerNetworkCallback(request, callback)
-            networkCallback = callback
+            synchronized(monitorLock) {
+                connectivityManager.registerNetworkCallback(request, callback)
+                networkCallback = callback
+            }
         } catch (e: Exception) {
             Log.e("SingBox", "Failed to register network callback", e)
         }
@@ -324,26 +362,40 @@ class HexPlatformInterface(
 
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         Log.i("SingBox", "closeDefaultInterfaceMonitor")
-        pendingUpdate?.let { debounceHandler.removeCallbacks(it) }
-        pendingUpdate = null
-        networkCallback?.let {
-            try {
-                connectivityManager.unregisterNetworkCallback(it)
-            } catch (e: Exception) {
-                Log.w("SingBox", "Failed to unregister network callback", e)
+        shutdown()
+    }
+
+    fun shutdown() {
+        synchronized(monitorLock) {
+            val handler = debounceHandler
+            pendingUpdate?.let { handler?.removeCallbacks(it) }
+            pendingUpdate = null
+            networkCallback?.let {
+                try {
+                    connectivityManager.unregisterNetworkCallback(it)
+                } catch (e: Exception) {
+                    Log.w("SingBox", "Failed to unregister network callback", e)
+                }
+                networkCallback = null
             }
-            networkCallback = null
+            monitorThread?.quitSafely()
+            monitorThread = null
+            debounceHandler = null
         }
     }
 
-    /**
-     * Debounce interface updates: collect rapid-fire callbacks within [DEBOUNCE_MS],
-     * then pick the best available network (WiFi > Ethernet > Cellular).
-     */
-    private fun debouncedPickBestInterface(listener: InterfaceUpdateListener) {
-        pendingUpdate?.let { debounceHandler.removeCallbacks(it) }
-        pendingUpdate = Runnable { notifyCurrentDefaultInterface(listener) }
-        debounceHandler.postDelayed(pendingUpdate!!, DEBOUNCE_MS)
+    private fun debouncedPickBestInterface(listener: InterfaceUpdateListener, delayMs: Long) {
+        synchronized(monitorLock) {
+            val handler = debounceHandler ?: return
+            pendingUpdate?.let { handler.removeCallbacks(it) }
+            val task = Runnable { notifyCurrentDefaultInterface(listener) }
+            pendingUpdate = task
+            if (delayMs <= 0L) {
+                handler.post(task)
+            } else {
+                handler.postDelayed(task, delayMs)
+            }
+        }
     }
 
     private fun notifyCurrentDefaultInterface(listener: InterfaceUpdateListener) {
@@ -351,6 +403,7 @@ class HexPlatformInterface(
             data class Candidate(val network: Network, val ifName: String, val caps: NetworkCapabilities)
             val candidates = mutableListOf<Candidate>()
 
+            @Suppress("DEPRECATION")
             for (network in connectivityManager.allNetworks) {
                 val caps = connectivityManager.getNetworkCapabilities(network) ?: continue
                 if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
@@ -376,12 +429,14 @@ class HexPlatformInterface(
                 return
             }
 
-            val isExpensive = best.caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
+            val isExpensive = !best.caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
             val isConstrained = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                best.caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED) == false
-            } else false
+                !best.caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED)
+            } else {
+                false
+            }
             val ifIndex = resolveInterfaceIndex(best.ifName)
-            Log.i("SingBox", "Default interface: ${best.ifName} index=$ifIndex (network=${best.network}, expensive=$isExpensive, constrained=$isConstrained)")
+            Log.i("SingBox", "Default interface: ${best.ifName} index=$ifIndex (expensive=$isExpensive, constrained=$isConstrained)")
             onUnderlyingNetworkChanged?.invoke(best.ifName, describeTransport(best.caps))
             listener.updateDefaultInterface(best.ifName, ifIndex, isExpensive, isConstrained)
         } catch (e: Exception) {
@@ -422,15 +477,13 @@ class HexCommandServerHandler : CommandServerHandler {
     }
 }
 
-// ── EmptyStringIterator ───────────────────────────────────────────────────────
+// ── Iterators ─────────────────────────────────────────────────────────────────
 
 class EmptyStringIterator : StringIterator {
     override fun hasNext(): Boolean = false
     override fun len(): Int = 0
     override fun next(): String = ""
 }
-
-// ── ListStringIterator ───────────────────────────────────────────────────────
 
 class ListStringIterator(private val items: List<String>) : StringIterator {
     private var index = 0
@@ -439,10 +492,8 @@ class ListStringIterator(private val items: List<String>) : StringIterator {
     override fun next(): String = items[index++]
 }
 
-// ── ListNetworkInterfaceIterator ─────────────────────────────────────────────
-
 class ListNetworkInterfaceIterator(
-    private val items: List<LibboxNetworkInterface>
+    private val items: List<LibboxNetworkInterface>,
 ) : NetworkInterfaceIterator {
     private var index = 0
     override fun hasNext(): Boolean = index < items.size

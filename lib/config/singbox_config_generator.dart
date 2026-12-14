@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import '../models/deblocker_runtime_bundle.dart';
 import '../models/offline_deblock_profile.dart';
@@ -31,24 +32,46 @@ class SingBoxConfigGenerator {
         enableCoreUrltest && (coreUrltestCandidates?.isNotEmpty ?? false);
     final proxyOutboundTag = useCoreUrltest ? 'auto' : 'proxy';
     final resolvedRoutingPolicy =
-      _resolveRoutingRuntimePolicy(routingRuntimePolicy);
-    final config = {
+        _resolveRoutingRuntimePolicy(routingRuntimePolicy);
+
+    final proxyServers = <String>{};
+    if (profile.server.trim().isNotEmpty) {
+      proxyServers.add(profile.server.trim());
+    }
+    if (useCoreUrltest && coreUrltestCandidates != null) {
+      for (final c in coreUrltestCandidates) {
+        if (c.server.trim().isNotEmpty) {
+          proxyServers.add(c.server.trim());
+        }
+      }
+    }
+
+    final endpoints = <Map<String, dynamic>>[];
+    final outbounds = _buildOutbounds(
+      profile,
+      endpointsOut: endpoints,
+      enableCoreUrltest: useCoreUrltest,
+      coreUrltestCandidates: coreUrltestCandidates,
+      enableTlsUtlsFingerprintSpoofing: enableTlsUtlsFingerprintSpoofing,
+    );
+
+    final effectiveSmartDatasetPath =
+        routingMode == RoutingMode.smart ? smartRoutingDatasetPath : null;
+
+    final config = <String, dynamic>{
       'log': _buildLog(logOutputPath: logOutputPath),
       'dns': _buildDns(
         routingMode,
-      routingPolicy: resolvedRoutingPolicy,
-        proxyServer: profile.server,
+        routingPolicy: resolvedRoutingPolicy,
+        proxyServers: proxyServers.toList(growable: false),
         remoteDetour: proxyOutboundTag,
         privateDnsHostname: privateDnsHostname,
         privateDnsResolvedIps: privateDnsResolvedIps,
+        smartRoutingDatasetPath: effectiveSmartDatasetPath,
       ),
       'inbounds': _buildInbounds(),
-      'outbounds': _buildOutbounds(
-        profile,
-        enableCoreUrltest: useCoreUrltest,
-        coreUrltestCandidates: coreUrltestCandidates,
-        enableTlsUtlsFingerprintSpoofing: enableTlsUtlsFingerprintSpoofing,
-      ),
+      if (endpoints.isNotEmpty) 'endpoints': endpoints,
+      'outbounds': outbounds,
       'route': _buildRoute(
         routingMode,
         routingPolicy: resolvedRoutingPolicy,
@@ -56,7 +79,7 @@ class SingBoxConfigGenerator {
         privateDnsHostname: privateDnsHostname,
         privateDnsServer: privateDnsServer,
         privateDnsResolvedIps: privateDnsResolvedIps,
-        smartRoutingDatasetPath: smartRoutingDatasetPath,
+        smartRoutingDatasetPath: effectiveSmartDatasetPath,
       ),
       'experimental': {
         'cache_file': {
@@ -156,21 +179,21 @@ class SingBoxConfigGenerator {
   static Map<String, dynamic> _buildDns(
     RoutingMode mode, {
     required RoutingRuntimePolicy routingPolicy,
-    String proxyServer = '',
+    List<String> proxyServers = const <String>[],
     String remoteDetour = 'proxy',
     String? privateDnsHostname,
     List<String>? privateDnsResolvedIps,
+    String? smartRoutingDatasetPath,
   }) {
     final servers = <Map<String, dynamic>>[
-      // DoH (DNS over HTTPS) напрямую — порт 443, ISP не блокирует.
-      // Используем IP-адрес чтобы избежать bootstrap-рекурсии.
+      // DoH (DNS over HTTPS) напрямую — порт 443, IP-адрес исключает bootstrap-рекурсию.
       {
         'tag': 'dns-direct',
         'address': 'https://1.1.1.1/dns-query',
         'strategy': 'prefer_ipv4',
         'detour': 'direct',
       },
-      // DoH через прокси — для проксируемого трафика.
+      // DoH через прокси — предотвращает утечку DNS-запросов проксируемого трафика к ISP.
       {
         'tag': 'dns-remote',
         'address': 'https://1.1.1.1/dns-query',
@@ -181,10 +204,14 @@ class SingBoxConfigGenerator {
 
     final rules = <Map<String, dynamic>>[];
 
-    // Адрес прокси-сервера резолвится напрямую, чтобы избежать рекурсии
-    if (proxyServer.isNotEmpty) {
+    // Домены самих прокси-серверов резолвим напрямую, чтобы избежать bootstrap-рекурсии.
+    final proxyDomains = proxyServers
+        .map((host) => host.trim())
+        .where((host) => host.isNotEmpty && InternetAddress.tryParse(host) == null)
+        .toList(growable: false);
+    if (proxyDomains.isNotEmpty) {
       rules.add({
-        'domain': [proxyServer],
+        'domain': proxyDomains,
         'server': 'dns-direct',
       });
     }
@@ -217,17 +244,31 @@ class SingBoxConfigGenerator {
       });
     }
 
-    // Bootstrap-правило добавляем последним, чтобы более специфичные
-    // domain/domain_suffix правила отрабатывали раньше.
+    if (mode == RoutingMode.smart &&
+        smartRoutingDatasetPath != null &&
+        smartRoutingDatasetPath.isNotEmpty) {
+      rules.add({
+        'rule_set': ['smart-routing'],
+        'server': 'dns-remote',
+      });
+    }
+
+    // Bootstrap-правило для собственных dialer-ов sing-box (outbound == any).
     rules.add({
       'outbound': 'any',
       'server': 'dns-direct',
     });
 
+    // В режимах, где трафик по умолчанию идёт через прокси (global, bypassLan, ruleBased),
+    // финальный DNS обязан идти через туннель (dns-remote), чтобы исключить DNS-утечки.
+    final dnsFinal = (mode == RoutingMode.smart || mode == RoutingMode.ruleBasedRu)
+        ? 'dns-direct'
+        : 'dns-remote';
+
     return <String, dynamic>{
       'servers': servers,
       'rules': rules,
-      'final': 'dns-direct',
+      'final': dnsFinal,
       'independent_cache': true,
       'strategy': 'prefer_ipv4',
     };
@@ -337,6 +378,7 @@ class SingBoxConfigGenerator {
 
   static List<Map<String, dynamic>> _buildOutbounds(
     ProxyProfile p, {
+    required List<Map<String, dynamic>> endpointsOut,
     bool enableCoreUrltest = false,
     List<ProxyProfile>? coreUrltestCandidates,
     bool enableTlsUtlsFingerprintSpoofing = true,
@@ -346,9 +388,12 @@ class SingBoxConfigGenerator {
       outbounds.addAll(
         _buildCoreUrltestPool(
           coreUrltestCandidates ?? [p],
+          endpointsOut: endpointsOut,
           enableTlsUtlsFingerprintSpoofing: enableTlsUtlsFingerprintSpoofing,
         ),
       );
+    } else if (p.isEndpointProtocol) {
+      endpointsOut.add(_buildWireGuardOrAwgEndpoint(p, tag: 'proxy'));
     } else {
       outbounds.add(
         _buildProxyOutbound(
@@ -371,6 +416,7 @@ class SingBoxConfigGenerator {
 
   static List<Map<String, dynamic>> _buildCoreUrltestPool(
     List<ProxyProfile> candidates, {
+    required List<Map<String, dynamic>> endpointsOut,
     bool enableTlsUtlsFingerprintSpoofing = true,
   }) {
     final unique = <String>{};
@@ -388,9 +434,14 @@ class SingBoxConfigGenerator {
     }
 
     if (pool.isEmpty) {
+      final first = candidates.first;
+      if (first.isEndpointProtocol) {
+        endpointsOut.add(_buildWireGuardOrAwgEndpoint(first, tag: 'proxy'));
+        return const <Map<String, dynamic>>[];
+      }
       return [
         _buildProxyOutbound(
-          candidates.first,
+          first,
           tag: 'proxy',
           enableTlsUtlsFingerprintSpoofing: enableTlsUtlsFingerprintSpoofing,
         )
@@ -402,13 +453,18 @@ class SingBoxConfigGenerator {
     for (var i = 0; i < pool.length; i++) {
       final tag = 'proxy-${i + 1}';
       proxyTags.add(tag);
-      outbounds.add(
-        _buildProxyOutbound(
-          pool[i],
-          tag: tag,
-          enableTlsUtlsFingerprintSpoofing: enableTlsUtlsFingerprintSpoofing,
-        ),
-      );
+      final candidate = pool[i];
+      if (candidate.isEndpointProtocol) {
+        endpointsOut.add(_buildWireGuardOrAwgEndpoint(candidate, tag: tag));
+      } else {
+        outbounds.add(
+          _buildProxyOutbound(
+            candidate,
+            tag: tag,
+            enableTlsUtlsFingerprintSpoofing: enableTlsUtlsFingerprintSpoofing,
+          ),
+        );
+      }
     }
 
     outbounds.add({
@@ -421,6 +477,42 @@ class SingBoxConfigGenerator {
       'interrupt_exist_connections': true,
     });
     return outbounds;
+  }
+
+  static List<(String host, int port)> _resolveWarpEndpointPairs(
+    OfflineDeblockSettings settings,
+  ) {
+    final pairs = <(String, int)>[
+      ('162.159.192.1', 2408),
+      ('162.159.192.5', 2408),
+      ('162.159.193.1', 2408),
+      ('162.159.193.5', 500),
+      ('188.114.96.1', 4500),
+      ('188.114.97.1', 1701),
+    ];
+
+    final customHostRaw = settings.warpEndpointHost.trim();
+    if (customHostRaw.isNotEmpty) {
+      var customHost = customHostRaw;
+      var customPort =
+          settings.warpEndpointPort > 0 && settings.warpEndpointPort <= 65535
+              ? settings.warpEndpointPort
+              : 2408;
+      if (!customHost.startsWith('[') && customHost.contains(':')) {
+        final colonIdx = customHost.lastIndexOf(':');
+        final parsedPort = int.tryParse(customHost.substring(colonIdx + 1));
+        if (parsedPort != null && parsedPort > 0 && parsedPort <= 65535) {
+          customHost = customHost.substring(0, colonIdx).trim();
+          customPort = parsedPort;
+        }
+      }
+      if (customHost.isNotEmpty &&
+          !pairs.any((p) => p.$1 == customHost && p.$2 == customPort)) {
+        pairs.add((customHost, customPort));
+      }
+    }
+
+    return pairs;
   }
 
   static List<Map<String, dynamic>> _buildOfflineDeblockEndpoints({
@@ -442,41 +534,29 @@ class SingBoxConfigGenerator {
       if (localAddressV6.isNotEmpty) '::/0',
     ];
 
-    final cfIps = [
-      '162.159.192.1',
-      '162.159.192.5',
-      '162.159.193.1',
-      '162.159.193.5',
-      '188.114.96.1',
-      '188.114.97.1',
-    ];
-    final cfPorts = [2408, 500, 4500, 1701];
-
+    final pairs = _resolveWarpEndpointPairs(settings);
     final endpoints = <Map<String, dynamic>>[];
-    int index = 0;
 
-    for (final ip in cfIps) {
-      for (final port in cfPorts) {
-        endpoints.add({
-          'type': 'wireguard',
-          'tag': 'warp-$index',
-          'address': localAddress,
-          'private_key': settings.warpPrivateKey.trim(),
-          'peers': [
-            {
-              'address': ip,
-              'port': port,
-              'public_key': settings.warpPeerPublicKey.trim(),
-              'allowed_ips': allowedIps,
-              'persistent_keepalive_interval': 30,
-            }
-          ],
-          'mtu': 1280,
-          'detour': 'direct',
-          'domain_resolver': 'dns-cf',
-        });
-        index++;
-      }
+    for (var i = 0; i < pairs.length; i++) {
+      final (host, port) = pairs[i];
+      endpoints.add({
+        'type': 'wireguard',
+        'tag': 'warp-$i',
+        'address': localAddress,
+        'private_key': settings.warpPrivateKey.trim(),
+        'peers': [
+          {
+            'address': host,
+            'port': port,
+            'public_key': settings.warpPeerPublicKey.trim(),
+            'allowed_ips': allowedIps,
+            'persistent_keepalive_interval': 30,
+          }
+        ],
+        'mtu': 1280,
+        'detour': 'direct',
+        'domain_resolver': 'dns-cf',
+      });
     }
 
     return endpoints;
@@ -506,32 +586,17 @@ class SingBoxConfigGenerator {
       return outbounds;
     }
 
-    // Generate warp outbound tags to use in urltest
-    final warpOutboundTags = <String>[];
-    int index = 0;
-    final cfIps = [
-      '162.159.192.1',
-      '162.159.192.5',
-      '162.159.193.1',
-      '162.159.193.5',
-      '188.114.96.1',
-      '188.114.97.1',
+    final pairs = _resolveWarpEndpointPairs(settings);
+    final warpOutboundTags = <String>[
+      for (var i = 0; i < pairs.length; i++) 'warp-$i',
     ];
-    final cfPorts = [2408, 500, 4500, 1701];
-
-    for (var _ in cfIps) {
-      for (var _ in cfPorts) {
-        warpOutboundTags.add('warp-$index');
-        index++;
-      }
-    }
 
     outbounds.add({
       'type': 'urltest',
       'tag': 'warp',
       'outbounds': warpOutboundTags,
-      'url': 'http://cp.cloudflare.com/generate_204',
-      'interval': '1m',
+      'url': 'https://cp.cloudflare.com/generate_204',
+      'interval': '2m',
       'tolerance': 50,
     });
 
@@ -688,15 +753,6 @@ class SingBoxConfigGenerator {
       case 'hysteria2':
         outbound = _buildHysteria2(p);
         break;
-      case 'shadowsocksr':
-        outbound = _buildShadowsocksR(p);
-        break;
-      case 'wireguard':
-        outbound = _buildWireGuard(p);
-        break;
-      case 'awg':
-        outbound = _buildAmneziaWG(p);
-        break;
       case 'socks':
         outbound = _buildSocks(p);
         break;
@@ -789,6 +845,7 @@ class SingBoxConfigGenerator {
       'tls': {
         'enabled': true,
         'server_name': p.sni.isNotEmpty ? p.sni : p.server,
+        if (p.insecure) 'insecure': true,
         'alpn': alpnList,
       },
     };
@@ -871,88 +928,115 @@ class SingBoxConfigGenerator {
     return outbound;
   }
 
-  // ── ShadowsocksR ──────────────────────────────────────────────────────────
+  // ── WireGuard / AmneziaWG (sing-box 1.11+ endpoints format) ───────────────
 
-  static Map<String, dynamic> _buildShadowsocksR(ProxyProfile p) => {
-        'type': 'shadowsocksr',
-        'tag': 'proxy',
-        'server': p.server,
-        'server_port': p.port,
-        'method': p.method,
-        'password': p.password,
-        'obfs': p.ssrObfs,
-        'obfs_param': p.ssrObfsParam,
-        'protocol': p.ssrProtocol,
-        'protocol_param': p.ssrProtocolParam,
-      };
-
-  // ── WireGuard ─────────────────────────────────────────────────────────────
-
-  static Map<String, dynamic> _buildWireGuard(ProxyProfile p) {
-    final localAddresses = p.wgLocalAddresses.isNotEmpty
-        ? p.wgLocalAddresses
-            .split(',')
-            .map((s) => s.trim())
-            .where((s) => s.isNotEmpty)
-            .toList()
-        : ['10.0.0.2/32'];
-    final outbound = <String, dynamic>{
-      'type': 'wireguard',
-      'tag': 'proxy',
-      'local_address': localAddresses,
-      'private_key': p.wgPrivateKey,
-      'peers': [
-        {
-          'server': p.server,
-          'server_port': p.port,
-          'public_key': p.wgPeerPublicKey,
-        }
-      ],
-      'mtu': p.wgMtu > 0 ? p.wgMtu : 1408,
-    };
-    if (p.wgPreSharedKey.isNotEmpty) {
-      outbound['pre_shared_key'] = p.wgPreSharedKey;
-    }
-    return outbound;
+  static List<String> _normalizeCidrList(String rawAddresses) {
+    final raw = rawAddresses
+        .split(',')
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (raw.isEmpty) return const <String>['10.0.0.2/32'];
+    return raw.map((addr) {
+      if (addr.contains('/')) return addr;
+      return addr.contains(':') ? '$addr/128' : '$addr/32';
+    }).toList(growable: false);
   }
 
-  // ── AmneziaWG ─────────────────────────────────────────────────────────────
-
-  static Map<String, dynamic> _buildAmneziaWG(ProxyProfile p) {
-    final outbound = _buildWireGuard(p);
-    if (p.wgJunkPacketCount > 0) {
-      outbound['junk_packet_count'] = p.wgJunkPacketCount;
-      outbound['junk_packet_min_size'] = p.wgJunkPacketMinSize;
-      outbound['junk_packet_max_size'] = p.wgJunkPacketMaxSize;
-    }
-    if (p.wgInitPacketJunkSize > 0) {
-      outbound['init_packet_junk_size'] = p.wgInitPacketJunkSize;
-    }
-    if (p.wgResponsePacketJunkSize > 0) {
-      outbound['response_packet_junk_size'] = p.wgResponsePacketJunkSize;
-    }
-    if (p.wgInitPacketMagicHeader > 0) {
-      outbound['init_packet_magic_header'] = p.wgInitPacketMagicHeader;
-    }
-    if (p.wgResponsePacketMagicHeader > 0) {
-      outbound['response_packet_magic_header'] = p.wgResponsePacketMagicHeader;
-    }
-    if (p.wgTransportPacketMagicHeader > 0) {
-      outbound['transport_packet_magic_header'] =
-          p.wgTransportPacketMagicHeader;
-    }
-    if (p.wgUnderloadPacketMagicHeader > 0) {
-      outbound['underload_packet_magic_header'] =
-          p.wgUnderloadPacketMagicHeader;
-    }
-    if (p.wgReserved.isNotEmpty) {
-      final parts = p.wgReserved.split(',');
+  static List<int>? _parseWgReserved(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    if (trimmed.contains(',')) {
+      final parts = trimmed.split(',');
       if (parts.length == 3) {
-        outbound['reserved'] =
-            parts.map((s) => int.tryParse(s.trim()) ?? 0).toList();
+        final parsed = parts.map((s) => int.tryParse(s.trim())).toList();
+        if (parsed.every((v) => v != null && v >= 0 && v <= 255)) {
+          return parsed.cast<int>();
+        }
+      }
+      return null;
+    }
+    try {
+      var normalized = trimmed.replaceAll('-', '+').replaceAll('_', '/');
+      while (normalized.length % 4 != 0) {
+        normalized += '=';
+      }
+      final bytes = base64.decode(normalized);
+      if (bytes.length == 3) {
+        return bytes.toList(growable: false);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Map<String, dynamic> _buildWireGuardOrAwgEndpoint(
+    ProxyProfile p, {
+    String tag = 'proxy',
+  }) {
+    final localAddresses = _normalizeCidrList(p.wgLocalAddresses);
+    final hasIpv6 = localAddresses.any((addr) => addr.contains(':'));
+    final allowedIps = <String>[
+      '0.0.0.0/0',
+      if (hasIpv6) '::/0',
+    ];
+
+    final peer = <String, dynamic>{
+      'address': p.server,
+      'port': p.port,
+      'public_key': p.wgPeerPublicKey,
+      'allowed_ips': allowedIps,
+      'persistent_keepalive_interval': 25,
+    };
+    if (p.wgPreSharedKey.isNotEmpty) {
+      peer['pre_shared_key'] = p.wgPreSharedKey;
+    }
+    final reserved = _parseWgReserved(p.wgReserved);
+    if (reserved != null) {
+      peer['reserved'] = reserved;
+    }
+
+    final endpoint = <String, dynamic>{
+      'type': 'wireguard',
+      'tag': tag,
+      'address': localAddresses,
+      'private_key': p.wgPrivateKey,
+      'peers': [peer],
+      'mtu': p.wgMtu >= 1200 && p.wgMtu <= 1500 ? p.wgMtu : 1408,
+      'detour': 'direct',
+      'domain_resolver': 'dns-direct',
+    };
+
+    // Поля обфускации AmneziaWG (для AmneziaWG-форка libbox.aar).
+    if (p.protocol == 'awg') {
+      if (p.wgJunkPacketCount > 0) {
+        endpoint['junk_packet_count'] = p.wgJunkPacketCount;
+        endpoint['junk_packet_min_size'] = p.wgJunkPacketMinSize;
+        endpoint['junk_packet_max_size'] = p.wgJunkPacketMaxSize;
+      }
+      if (p.wgInitPacketJunkSize > 0) {
+        endpoint['init_packet_junk_size'] = p.wgInitPacketJunkSize;
+      }
+      if (p.wgResponsePacketJunkSize > 0) {
+        endpoint['response_packet_junk_size'] = p.wgResponsePacketJunkSize;
+      }
+      if (p.wgInitPacketMagicHeader > 0) {
+        endpoint['init_packet_magic_header'] = p.wgInitPacketMagicHeader;
+      }
+      if (p.wgResponsePacketMagicHeader > 0) {
+        endpoint['response_packet_magic_header'] =
+            p.wgResponsePacketMagicHeader;
+      }
+      if (p.wgUnderloadPacketMagicHeader > 0) {
+        endpoint['underload_packet_magic_header'] =
+            p.wgUnderloadPacketMagicHeader;
+      }
+      if (p.wgTransportPacketMagicHeader > 0) {
+        endpoint['transport_packet_magic_header'] =
+            p.wgTransportPacketMagicHeader;
       }
     }
-    return outbound;
+
+    return endpoint;
   }
 
   // ── SOCKS5 ────────────────────────────────────────────────────────────────
@@ -1029,6 +1113,7 @@ class SingBoxConfigGenerator {
     final tls = <String, dynamic>{
       'enabled': true,
       'server_name': p.sni.isNotEmpty ? p.sni : p.server,
+      if (p.insecure) 'insecure': true,
     };
 
     if (enableTlsUtlsFingerprintSpoofing) {
@@ -1141,7 +1226,9 @@ class SingBoxConfigGenerator {
           'service_name': p.grpcServiceName,
         };
       case 'xhttp':
-        // В sing-box используем HTTPUpgrade как ближайший stealth-аналог xhttp.
+      case 'httpupgrade':
+      case 'splithttp':
+        // В sing-box используем HTTPUpgrade как ближайший stealth-аналог xhttp/splithttp.
         // На уровне провайдера дополнительно включён тихий fallback на WS.
         return {
           'type': 'httpupgrade',
@@ -1152,10 +1239,11 @@ class SingBoxConfigGenerator {
           },
         };
       case 'h2':
+      case 'http':
         return {
           'type': 'http',
-          'host': [p.sni.isNotEmpty ? p.sni : p.server],
-          'path': '/',
+          'host': [_resolveHostHeader(p)],
+          'path': p.wsPath.isNotEmpty ? p.wsPath : '/',
         };
       default:
         return {'type': p.transport};
@@ -1291,15 +1379,6 @@ class SingBoxConfigGenerator {
 
 
     return {
-      if (smartRoutingDatasetPath != null)
-        'rule_set': [
-          {
-            'tag': 'smart-routing',
-            'type': 'local',
-            'format': 'source',
-            'path': smartRoutingDatasetPath,
-          }
-        ],
       'rules': rules,
       'final': proxyOutboundTag,
       'auto_detect_interface': true,

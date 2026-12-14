@@ -5,7 +5,7 @@ import '../models/proxy_profile.dart';
 /// Порт класса URIParser из SingBoxConfig.h (SOTA Segment).
 ///
 /// Поддерживаемые протоколы:
-///   vless://      — VLESS + Reality TLS
+///   vless://      — VLESS + TLS / Reality
 ///   ss://         — Shadowsocks (SIP002 и legacy)
 ///   trojan://     — Trojan
 ///   tuic://       — TUIC v5
@@ -13,7 +13,6 @@ import '../models/proxy_profile.dart';
 ///   hysteria://   — Hysteria v1
 ///   hy2://        — Hysteria2
 ///   hysteria2://  — Hysteria2
-///   ssr://        — ShadowsocksR
 ///   wireguard://  — WireGuard
 ///   wg://         — WireGuard (alias)
 ///   awg://        — AmneziaWG
@@ -26,46 +25,48 @@ class UriParser {
 
   static bool isSupported(String uri) {
     final t = uri.trim();
-    return t.startsWith('vless://') ||
-        t.startsWith('ss://') ||
-        t.startsWith('trojan://') ||
-        t.startsWith('tuic://') ||
-        t.startsWith('vmess://') ||
-        t.startsWith('hysteria://') ||
-        t.startsWith('hy2://') ||
-        t.startsWith('hysteria2://') ||
-        t.startsWith('ssr://') ||
-        t.startsWith('wireguard://') ||
-        t.startsWith('wg://') ||
-        t.startsWith('awg://') ||
-        t.startsWith('socks5://') ||
-        t.startsWith('socks://') ||
-        t.startsWith('ssh://') ||
+    final lower = t.toLowerCase();
+    return lower.startsWith('vless://') ||
+        lower.startsWith('ss://') ||
+        lower.startsWith('trojan://') ||
+        lower.startsWith('tuic://') ||
+        lower.startsWith('vmess://') ||
+        lower.startsWith('hysteria://') ||
+        lower.startsWith('hy2://') ||
+        lower.startsWith('hysteria2://') ||
+        lower.startsWith('wireguard://') ||
+        lower.startsWith('wg://') ||
+        lower.startsWith('awg://') ||
+        lower.startsWith('socks5://') ||
+        lower.startsWith('socks://') ||
+        lower.startsWith('ssh://') ||
         // http:// as proxy only when auth credentials present
-        (t.startsWith('http://') && t.contains('@'));
+        (lower.startsWith('http://') && t.contains('@'));
   }
 
   static ProxyProfile parse(String uri) {
     final t = uri.trim();
-    if (t.startsWith('vless://')) return _parseVless(t);
-    if (t.startsWith('ss://')) return _parseShadowsocks(t);
-    if (t.startsWith('trojan://')) return _parseTrojan(t);
-    if (t.startsWith('tuic://')) return _parseTuic(t);
-    if (t.startsWith('vmess://')) return _parseVmess(t);
-    if (t.startsWith('hysteria://')) return _parseHysteria(t);
-    if (t.startsWith('hy2://') || t.startsWith('hysteria2://')) {
+    final lower = t.toLowerCase();
+    if (lower.startsWith('vless://')) return _parseVless(t);
+    if (lower.startsWith('ss://')) return _parseShadowsocks(t);
+    if (lower.startsWith('trojan://')) return _parseTrojan(t);
+    if (lower.startsWith('tuic://')) return _parseTuic(t);
+    if (lower.startsWith('vmess://')) return _parseVmess(t);
+    if (lower.startsWith('hysteria://')) return _parseHysteria(t);
+    if (lower.startsWith('hy2://') || lower.startsWith('hysteria2://')) {
       return _parseHysteria2(t);
     }
-    if (t.startsWith('ssr://')) return _parseShadowsocksR(t);
-    if (t.startsWith('wireguard://') || t.startsWith('wg://')) {
+    if (lower.startsWith('wireguard://') || lower.startsWith('wg://')) {
       return _parseWireGuard(t);
     }
-    if (t.startsWith('awg://')) return _parseAmneziaWG(t);
-    if (t.startsWith('socks5://') || t.startsWith('socks://')) {
+    if (lower.startsWith('awg://')) return _parseAmneziaWG(t);
+    if (lower.startsWith('socks5://') || lower.startsWith('socks://')) {
       return _parseSocks(t);
     }
-    if (t.startsWith('http://')) return _parseHttpProxy(t);
-    if (t.startsWith('ssh://')) return _parseSsh(t);
+    if (lower.startsWith('http://') && t.contains('@')) {
+      return _parseHttpProxy(t);
+    }
+    if (lower.startsWith('ssh://')) return _parseSsh(t);
     return ProxyProfile(protocol: '', server: '', rawUri: uri);
   }
 
@@ -85,12 +86,18 @@ class UriParser {
         return ProxyProfile(protocol: 'vless', server: '', rawUri: uri);
       }
 
-      final uuid = body.substring(0, atIdx);
+      final uuid = _safeDecodeComponent(body.substring(0, atIdx));
       final (server, port) = _parseHostPort(body.substring(atIdx + 1));
 
-      final security = params?['security'] ?? 'tls';
+      final security = (params?['security'] ?? 'tls').toLowerCase();
       final isReality = security == 'reality';
-      final transport = params?['type'] ?? 'tcp';
+      final transport = (params?['type'] ?? 'tcp').toLowerCase();
+      final isWebTransport = transport == 'ws' ||
+          transport == 'xhttp' ||
+          transport == 'httpupgrade' ||
+          transport == 'splithttp' ||
+          transport == 'h2' ||
+          transport == 'http';
 
       return ProxyProfile(
         name: name ?? 'VLESS $server',
@@ -100,23 +107,20 @@ class UriParser {
         uuid: uuid,
         flow: params?['flow'] ?? '',
         tls: security == 'tls' || isReality,
-        sni: params?['sni'] ?? '',
+        sni: params?['sni'] ?? params?['peer'] ?? '',
         fingerprint: params?['fp'] ?? 'chrome',
         alpn: params?['alpn'] ?? '',
+        insecure: _parseBoolFlag(params?['allowInsecure'] ?? params?['insecure']),
         reality: isReality,
         realityPublicKey: params?['pbk'] ?? '',
         realityShortId: params?['sid'] ?? '',
         transport: transport,
-        wsPath: (transport == 'ws' || transport == 'xhttp')
-            ? (params?['path'] ?? '/')
-            : '/',
-        wsHost: (transport == 'ws' || transport == 'xhttp')
-            ? (params?['host'] ?? '')
-            : '',
+        wsPath: isWebTransport ? (params?['path'] ?? '/') : '/',
+        wsHost: isWebTransport ? (params?['host'] ?? '') : '',
         grpcServiceName:
             transport == 'grpc' ? (params?['serviceName'] ?? '') : '',
         rawUri: uri,
-        isValid: server.isNotEmpty && uuid.isNotEmpty,
+        isValid: server.isNotEmpty && uuid.isNotEmpty && _isValidPort(port),
       );
     } catch (_) {
       return ProxyProfile(protocol: 'vless', server: '', rawUri: uri);
@@ -137,13 +141,23 @@ class UriParser {
       String server = '';
       int port = 443;
 
-      final atIdx = body.indexOf('@');
+      final atIdx = body.lastIndexOf('@');
       if (atIdx >= 0) {
-        // SIP002
-        final userInfo = _base64Decode(body.substring(0, atIdx));
+        // SIP002 (base64 или plain method:password)
+        final rawUserInfo = body.substring(0, atIdx);
+        String userInfo = _base64Decode(rawUserInfo);
+        if (!userInfo.contains(':')) {
+          final decodedPlain = _safeDecodeComponent(rawUserInfo);
+          if (decodedPlain.contains(':')) {
+            userInfo = decodedPlain;
+          }
+        }
         String hostPort = body.substring(atIdx + 1);
         final qIdx = hostPort.indexOf('?');
         if (qIdx >= 0) hostPort = hostPort.substring(0, qIdx);
+        if (hostPort.endsWith('/')) {
+          hostPort = hostPort.substring(0, hostPort.length - 1);
+        }
         final colonIdx = userInfo.indexOf(':');
         if (colonIdx >= 0) {
           method = userInfo.substring(0, colonIdx);
@@ -155,7 +169,7 @@ class UriParser {
         final qIdx = body.indexOf('?');
         if (qIdx >= 0) body = body.substring(0, qIdx);
         final decoded = _base64Decode(body);
-        final at2 = decoded.indexOf('@');
+        final at2 = decoded.lastIndexOf('@');
         if (at2 >= 0) {
           final userInfo = decoded.substring(0, at2);
           final colonIdx = userInfo.indexOf(':');
@@ -176,7 +190,10 @@ class UriParser {
         method: method,
         tls: false,
         rawUri: uri,
-        isValid: server.isNotEmpty && password.isNotEmpty && method.isNotEmpty,
+        isValid: server.isNotEmpty &&
+            password.isNotEmpty &&
+            method.isNotEmpty &&
+            _isValidPort(port),
       );
     } catch (_) {
       return ProxyProfile(protocol: 'shadowsocks', server: '', rawUri: uri);
@@ -194,14 +211,22 @@ class UriParser {
       final params = _extractQuery(body);
       if (params != null) body = body.substring(0, body.indexOf('?'));
 
-      final atIdx = body.indexOf('@');
+      final atIdx = body.lastIndexOf('@');
       if (atIdx < 0) {
         return ProxyProfile(protocol: 'trojan', server: '', rawUri: uri);
       }
 
-      final password = body.substring(0, atIdx);
+      final password = _safeDecodeComponent(body.substring(0, atIdx));
       final (server, port) = _parseHostPort(body.substring(atIdx + 1));
-      final transport = params?['type'] ?? 'tcp';
+      final transport = (params?['type'] ?? 'tcp').toLowerCase();
+      final security = (params?['security'] ?? 'tls').toLowerCase();
+      final isReality = security == 'reality';
+      final isWebTransport = transport == 'ws' ||
+          transport == 'xhttp' ||
+          transport == 'httpupgrade' ||
+          transport == 'splithttp' ||
+          transport == 'h2' ||
+          transport == 'http';
 
       return ProxyProfile(
         name: name ?? 'Trojan $server',
@@ -209,17 +234,21 @@ class UriParser {
         server: server,
         port: port,
         password: password,
-        tls: true,
-        sni: params?['sni'] ?? server,
+        tls: security != 'none',
+        sni: params?['sni'] ?? params?['peer'] ?? server,
         fingerprint: params?['fp'] ?? 'chrome',
         alpn: params?['alpn'] ?? 'h2,http/1.1',
+        insecure: _parseBoolFlag(params?['allowInsecure'] ?? params?['insecure']),
+        reality: isReality,
+        realityPublicKey: params?['pbk'] ?? '',
+        realityShortId: params?['sid'] ?? '',
         transport: transport,
-        wsPath: transport == 'ws' ? (params?['path'] ?? '/') : '/',
-        wsHost: transport == 'ws' ? (params?['host'] ?? '') : '',
+        wsPath: isWebTransport ? (params?['path'] ?? '/') : '/',
+        wsHost: isWebTransport ? (params?['host'] ?? '') : '',
         grpcServiceName:
             transport == 'grpc' ? (params?['serviceName'] ?? '') : '',
         rawUri: uri,
-        isValid: server.isNotEmpty && password.isNotEmpty,
+        isValid: server.isNotEmpty && password.isNotEmpty && _isValidPort(port),
       );
     } catch (_) {
       return ProxyProfile(protocol: 'trojan', server: '', rawUri: uri);
@@ -244,8 +273,12 @@ class UriParser {
 
       final userInfo = body.substring(0, atIdx);
       final colonIdx = userInfo.indexOf(':');
-      final uuid = colonIdx >= 0 ? userInfo.substring(0, colonIdx) : userInfo;
-      final password = colonIdx >= 0 ? userInfo.substring(colonIdx + 1) : '';
+      final uuid = _safeDecodeComponent(
+        colonIdx >= 0 ? userInfo.substring(0, colonIdx) : userInfo,
+      );
+      final password = colonIdx >= 0
+          ? _safeDecodeComponent(userInfo.substring(colonIdx + 1))
+          : '';
       final (server, port) = _parseHostPort(body.substring(atIdx + 1));
 
       return ProxyProfile(
@@ -258,10 +291,15 @@ class UriParser {
         tls: true,
         sni: params?['sni'] ?? server,
         alpn: params?['alpn'] ?? 'h3',
+        insecure: _parseBoolFlag(
+          params?['allow_insecure'] ??
+              params?['allowInsecure'] ??
+              params?['insecure'],
+        ),
         congestionControl: params?['congestion_control'] ?? 'bbr',
         udpRelayMode: params?['udp_relay_mode'] ?? 'native',
         rawUri: uri,
-        isValid: server.isNotEmpty && uuid.isNotEmpty,
+        isValid: server.isNotEmpty && uuid.isNotEmpty && _isValidPort(port),
       );
     } catch (_) {
       return ProxyProfile(protocol: 'tuic', server: '', rawUri: uri);
@@ -279,24 +317,26 @@ class UriParser {
       }
       final j = jsonDecode(decoded) as Map<String, dynamic>;
       final server = j['add'] as String? ?? '';
-      final port = int.tryParse((j['port'] ?? '443').toString()) ?? 443;
+      final port = int.tryParse((j['port'] ?? '443').toString()) ?? -1;
       final uuid = j['id'] as String? ?? '';
       final alterId = int.tryParse((j['aid'] ?? '0').toString()) ?? 0;
       final security =
           j['scy'] as String? ?? j['security'] as String? ?? 'auto';
-      final net = j['net'] as String? ?? 'tcp';
+      final net = (j['net'] as String? ?? 'tcp').toLowerCase();
       final host = j['host'] as String? ?? '';
       final path = j['path'] as String? ?? '/';
-      final tlsStr = j['tls'] as String? ?? '';
+      final tlsStr = (j['tls'] as String? ?? '').toLowerCase();
       final tls = tlsStr == 'tls' || tlsStr == 'reality';
       final isReality = tlsStr == 'reality';
       final sni = j['sni'] as String? ?? '';
       final fp = j['fp'] as String? ?? 'chrome';
       final alpn = j['alpn'] as String? ?? '';
-      final name = Uri.decodeComponent(j['ps'] as String? ?? 'VMess $server');
+      final name = _safeDecodeComponent(j['ps'] as String? ?? 'VMess $server');
       final pbk = j['pbk'] as String? ?? '';
       final sid = j['sid'] as String? ?? '';
       final flow = j['flow'] as String? ?? '';
+      final insecure = _parseBoolFlag(j['allowInsecure']?.toString() ??
+          j['skip-cert-verify']?.toString());
       return ProxyProfile(
         name: name,
         protocol: 'vmess',
@@ -309,16 +349,21 @@ class UriParser {
         sni: sni,
         fingerprint: fp,
         alpn: alpn,
+        insecure: insecure,
         reality: isReality,
         realityPublicKey: pbk,
         realityShortId: sid,
         flow: flow,
         transport: net,
-        wsPath: (net == 'ws' || net == 'h2') ? path : '/',
-        wsHost: (net == 'ws' || net == 'h2') ? host : '',
+        wsPath: (net == 'ws' || net == 'h2' || net == 'httpupgrade' || net == 'xhttp')
+            ? path
+            : '/',
+        wsHost: (net == 'ws' || net == 'h2' || net == 'httpupgrade' || net == 'xhttp')
+            ? host
+            : '',
         grpcServiceName: net == 'grpc' ? path : '',
         rawUri: uri,
-        isValid: server.isNotEmpty && uuid.isNotEmpty,
+        isValid: server.isNotEmpty && uuid.isNotEmpty && _isValidPort(port),
       );
     } catch (_) {
       return ProxyProfile(protocol: 'vmess', server: '', rawUri: uri);
@@ -344,12 +389,12 @@ class UriParser {
         tls: true,
         sni: params['peer'] ?? params['sni'] ?? server,
         alpn: params['alpn'] ?? 'h3',
-        insecure: params['insecure'] == '1',
+        insecure: _parseBoolFlag(params['insecure']),
         upMbps: int.tryParse(params['upmbps'] ?? '0') ?? 0,
         downMbps: int.tryParse(params['downmbps'] ?? '0') ?? 0,
         obfsPassword: params['obfsParam'] ?? params['obfs-password'] ?? '',
         rawUri: uri,
-        isValid: server.isNotEmpty,
+        isValid: server.isNotEmpty && _isValidPort(port),
       );
     } catch (_) {
       return ProxyProfile(protocol: 'hysteria', server: '', rawUri: uri);
@@ -360,18 +405,22 @@ class UriParser {
   // hy2://auth@server:port?sni=SNI&insecure=1&obfs=salamander&obfs-password=pass#name
   static ProxyProfile _parseHysteria2(String uri) {
     try {
-      final scheme = uri.startsWith('hy2://') ? 'hy2://' : 'hysteria2://';
-      String body = uri.substring(scheme.length);
+      final isHy2 = uri.toLowerCase().startsWith('hy2://');
+      final schemeLen = isHy2 ? 'hy2://'.length : 'hysteria2://'.length;
+      String body = uri.substring(schemeLen);
       final name = _extractFragment(body);
       if (name != null) body = body.substring(0, body.lastIndexOf('#'));
       final params = _extractQuery(body) ?? {};
       if (body.contains('?')) body = body.substring(0, body.indexOf('?'));
       String password = '';
       String hostPort = body;
-      final atIdx = body.indexOf('@');
+      final atIdx = body.lastIndexOf('@');
       if (atIdx >= 0) {
-        password = Uri.decodeComponent(body.substring(0, atIdx));
+        password = _safeDecodeComponent(body.substring(0, atIdx));
         hostPort = body.substring(atIdx + 1);
+      }
+      if (hostPort.endsWith('/')) {
+        hostPort = hostPort.substring(0, hostPort.length - 1);
       }
       final (server, port) = _parseHostPort(hostPort);
       return ProxyProfile(
@@ -381,94 +430,78 @@ class UriParser {
         port: port,
         password: password,
         tls: true,
-        sni: params['sni'] ?? server,
-        insecure: params['insecure'] == '1',
-        obfsPassword: params['obfs-password'] ?? '',
+        sni: params['sni'] ?? params['peer'] ?? server,
+        alpn: params['alpn'] ?? '',
+        insecure: _parseBoolFlag(params['insecure'] ?? params['allowInsecure']),
+        obfsPassword: params['obfs-password'] ?? params['obfsParam'] ?? '',
         rawUri: uri,
-        isValid: server.isNotEmpty,
+        isValid: server.isNotEmpty && _isValidPort(port),
       );
     } catch (_) {
       return ProxyProfile(protocol: 'hysteria2', server: '', rawUri: uri);
     }
   }
 
-  // ── ShadowsocksR ──────────────────────────────────────────────────────────
-  // ssr://BASE64(server:port:protocol:method:obfs:BASE64(pass)/?obfsparam=...&protoparam=...&remarks=...)
-  static ProxyProfile _parseShadowsocksR(String uri) {
-    try {
-      final encoded = uri.substring('ssr://'.length);
-      final decoded = _base64Decode(encoded);
-      if (decoded.isEmpty) {
-        return ProxyProfile(protocol: 'shadowsocksr', server: '', rawUri: uri);
-      }
-      final params = <String, String>{};
-      String mainPart = decoded;
-      final qIdx = decoded.indexOf('/?');
-      if (qIdx >= 0) {
-        mainPart = decoded.substring(0, qIdx);
-        final qs = decoded.substring(qIdx + 2);
-        for (final part in qs.split('&')) {
-          final eq = part.indexOf('=');
-          if (eq < 0) continue;
-          params[part.substring(0, eq)] = _base64Decode(part.substring(eq + 1));
-        }
-      }
-      final parts = mainPart.split(':');
-      if (parts.length < 6) {
-        return ProxyProfile(protocol: 'shadowsocksr', server: '', rawUri: uri);
-      }
-      final server = parts[0];
-      final port = int.tryParse(parts[1]) ?? 443;
-      final ssrProtocol = parts[2];
-      final method = parts[3];
-      final ssrObfs = parts[4];
-      final password = _base64Decode(parts[5]);
-      final remarks = params['remarks']?.trim() ?? '';
-      return ProxyProfile(
-        name: remarks.isNotEmpty ? remarks : 'SSR $server',
-        protocol: 'shadowsocksr',
-        server: server,
-        port: port,
-        password: password,
-        method: method,
-        ssrObfs: ssrObfs,
-        ssrObfsParam: params['obfsparam'] ?? '',
-        ssrProtocol: ssrProtocol,
-        ssrProtocolParam: params['protoparam'] ?? '',
-        tls: false,
-        rawUri: uri,
-        isValid: server.isNotEmpty && password.isNotEmpty,
-      );
-    } catch (_) {
-      return ProxyProfile(protocol: 'shadowsocksr', server: '', rawUri: uri);
-    }
-  }
-
   // ── WireGuard ─────────────────────────────────────────────────────────────
-  // wireguard://server:port?private_key=...&pub=...&psk=...&addr=10.0.0.2/32&mtu=1408#name
+  // Стандартный формат (Happ/Hiddify/v2rayN):
+  //   wireguard://PRIVATE_KEY@server:port?publickey=...&address=10.0.0.2/32&mtu=1408&reserved=1,2,3#name
+  // Legacy-формат:
+  //   wireguard://server:port?private_key=...&pub=...&psk=...&addr=10.0.0.2/32&mtu=1408#name
   static ProxyProfile _parseWireGuard(String uri) {
     try {
-      final isWg = uri.startsWith('wg://');
+      final isWg = uri.toLowerCase().startsWith('wg://');
       String body =
           uri.substring(isWg ? 'wg://'.length : 'wireguard://'.length);
       final name = _extractFragment(body);
       if (name != null) body = body.substring(0, body.lastIndexOf('#'));
       final params = _extractQuery(body) ?? {};
       if (body.contains('?')) body = body.substring(0, body.indexOf('?'));
-      final (server, port) = _parseHostPort(body);
+
+      String privateKey = '';
+      String hostPort = body;
+      final atIdx = body.lastIndexOf('@');
+      if (atIdx >= 0) {
+        privateKey = _safeDecodeComponent(body.substring(0, atIdx));
+        hostPort = body.substring(atIdx + 1);
+      }
+      if (privateKey.isEmpty) {
+        privateKey = params['private_key'] ??
+            params['privateKey'] ??
+            params['secretkey'] ??
+            '';
+      }
+      if (hostPort.endsWith('/')) {
+        hostPort = hostPort.substring(0, hostPort.length - 1);
+      }
+      final (server, port) = _parseHostPort(hostPort, defaultPort: 51820);
+      final peerPublicKey = params['publickey'] ??
+          params['public_key'] ??
+          params['pub'] ??
+          params['peer_public_key'] ??
+          '';
+      final psk = params['presharedkey'] ??
+          params['pre_shared_key'] ??
+          params['psk'] ??
+          '';
+      final localAddr =
+          params['address'] ?? params['addr'] ?? params['ip'] ?? '10.0.0.2/32';
       return ProxyProfile(
         name: name ?? 'WireGuard $server',
         protocol: 'wireguard',
         server: server,
         port: port,
-        wgPrivateKey: params['private_key'] ?? '',
-        wgPeerPublicKey: params['pub'] ?? params['public_key'] ?? '',
-        wgPreSharedKey: params['psk'] ?? params['pre_shared_key'] ?? '',
-        wgLocalAddresses: params['addr'] ?? params['address'] ?? '10.0.0.2/32',
+        wgPrivateKey: privateKey,
+        wgPeerPublicKey: peerPublicKey,
+        wgPreSharedKey: psk,
+        wgLocalAddresses: localAddr,
         wgMtu: int.tryParse(params['mtu'] ?? '1408') ?? 1408,
+        wgReserved: params['reserved'] ?? '',
         tls: false,
         rawUri: uri,
-        isValid: server.isNotEmpty,
+        isValid: server.isNotEmpty &&
+            _isValidPort(port) &&
+            privateKey.isNotEmpty &&
+            peerPublicKey.isNotEmpty,
       );
     } catch (_) {
       return ProxyProfile(protocol: 'wireguard', server: '', rawUri: uri);
@@ -476,12 +509,9 @@ class UriParser {
   }
 
   // ── AmneziaWG ─────────────────────────────────────────────────────────────
-  // awg://server:port?private_key=...&pub=...&psk=...&addr=...&mtu=...
-  //   &reserved=b1,b2,b3&junk_packet_count=...&junk_packet_min_size=...
-  //   &junk_packet_max_size=...&init_packet_junk_size=...
-  //   &response_packet_junk_size=...&init_packet_magic_header=...
-  //   &response_packet_magic_header=...&transport_packet_magic_header=...
-  //   &underload_packet_magic_header=...#name
+  // Поддерживает оба формата:
+  //   awg://PRIVATE_KEY@server:port?publickey=...&address=...&jc=...&jmin=...&jmax=...&s1=...&s2=...&h1=...&h2=...&h3=...&h4=...#name
+  //   awg://server:port?private_key=...&pub=...&junk_packet_count=...#name
   static ProxyProfile _parseAmneziaWG(String uri) {
     try {
       String body = uri.substring('awg://'.length);
@@ -489,39 +519,82 @@ class UriParser {
       if (name != null) body = body.substring(0, body.lastIndexOf('#'));
       final params = _extractQuery(body) ?? {};
       if (body.contains('?')) body = body.substring(0, body.indexOf('?'));
-      final (server, port) = _parseHostPort(body);
+
+      String privateKey = '';
+      String hostPort = body;
+      final atIdx = body.lastIndexOf('@');
+      if (atIdx >= 0) {
+        privateKey = _safeDecodeComponent(body.substring(0, atIdx));
+        hostPort = body.substring(atIdx + 1);
+      }
+      if (privateKey.isEmpty) {
+        privateKey = params['private_key'] ??
+            params['privateKey'] ??
+            params['secretkey'] ??
+            '';
+      }
+      if (hostPort.endsWith('/')) {
+        hostPort = hostPort.substring(0, hostPort.length - 1);
+      }
+      final (server, port) = _parseHostPort(hostPort, defaultPort: 51820);
+      final peerPublicKey = params['publickey'] ??
+          params['public_key'] ??
+          params['pub'] ??
+          params['peer_public_key'] ??
+          '';
+      final psk = params['presharedkey'] ??
+          params['pre_shared_key'] ??
+          params['psk'] ??
+          '';
+      final localAddr =
+          params['address'] ?? params['addr'] ?? params['ip'] ?? '10.0.0.2/32';
+
+      int parseIntParam(List<String> keys) {
+        for (final k in keys) {
+          final v = params[k];
+          if (v != null && v.isNotEmpty) {
+            final parsed = int.tryParse(v);
+            if (parsed != null) return parsed;
+          }
+        }
+        return 0;
+      }
+
       return ProxyProfile(
         name: name ?? 'AWG $server',
         protocol: 'awg',
         server: server,
         port: port,
-        wgPrivateKey: params['private_key'] ?? '',
-        wgPeerPublicKey: params['pub'] ?? params['public_key'] ?? '',
-        wgPreSharedKey: params['psk'] ?? '',
-        wgLocalAddresses: params['addr'] ?? '10.0.0.2/32',
+        wgPrivateKey: privateKey,
+        wgPeerPublicKey: peerPublicKey,
+        wgPreSharedKey: psk,
+        wgLocalAddresses: localAddr,
         wgMtu: int.tryParse(params['mtu'] ?? '1408') ?? 1408,
         wgReserved: params['reserved'] ?? '',
-        wgJunkPacketCount:
-            int.tryParse(params['junk_packet_count'] ?? '0') ?? 0,
+        wgJunkPacketCount: parseIntParam(const ['junk_packet_count', 'jc', 'Jc']),
         wgJunkPacketMinSize:
-            int.tryParse(params['junk_packet_min_size'] ?? '0') ?? 0,
+            parseIntParam(const ['junk_packet_min_size', 'jmin', 'Jmin']),
         wgJunkPacketMaxSize:
-            int.tryParse(params['junk_packet_max_size'] ?? '0') ?? 0,
+            parseIntParam(const ['junk_packet_max_size', 'jmax', 'Jmax']),
         wgInitPacketJunkSize:
-            int.tryParse(params['init_packet_junk_size'] ?? '0') ?? 0,
+            parseIntParam(const ['init_packet_junk_size', 's1', 'S1']),
         wgResponsePacketJunkSize:
-            int.tryParse(params['response_packet_junk_size'] ?? '0') ?? 0,
+            parseIntParam(const ['response_packet_junk_size', 's2', 'S2']),
+        // WireGuard типы пакетов: H1=Init (1), H2=Response (2), H3=Underload/Cookie (3), H4=Transport (4)
         wgInitPacketMagicHeader:
-            int.tryParse(params['init_packet_magic_header'] ?? '0') ?? 0,
+            parseIntParam(const ['init_packet_magic_header', 'h1', 'H1']),
         wgResponsePacketMagicHeader:
-            int.tryParse(params['response_packet_magic_header'] ?? '0') ?? 0,
-        wgTransportPacketMagicHeader:
-            int.tryParse(params['transport_packet_magic_header'] ?? '0') ?? 0,
+            parseIntParam(const ['response_packet_magic_header', 'h2', 'H2']),
         wgUnderloadPacketMagicHeader:
-            int.tryParse(params['underload_packet_magic_header'] ?? '0') ?? 0,
+            parseIntParam(const ['underload_packet_magic_header', 'h3', 'H3']),
+        wgTransportPacketMagicHeader:
+            parseIntParam(const ['transport_packet_magic_header', 'h4', 'H4']),
         tls: false,
         rawUri: uri,
-        isValid: server.isNotEmpty,
+        isValid: server.isNotEmpty &&
+            _isValidPort(port) &&
+            privateKey.isNotEmpty &&
+            peerPublicKey.isNotEmpty,
       );
     } catch (_) {
       return ProxyProfile(protocol: 'awg', server: '', rawUri: uri);
@@ -532,7 +605,7 @@ class UriParser {
   // socks5://[user:pass@]server:port[#name]
   static ProxyProfile _parseSocks(String uri) {
     try {
-      final isSocks5 = uri.startsWith('socks5://');
+      final isSocks5 = uri.toLowerCase().startsWith('socks5://');
       String body =
           uri.substring(isSocks5 ? 'socks5://'.length : 'socks://'.length);
       final name = _extractFragment(body);
@@ -541,9 +614,9 @@ class UriParser {
       String user = '';
       String password = '';
       String hostPort = body;
-      final atIdx = body.indexOf('@');
+      final atIdx = body.lastIndexOf('@');
       if (atIdx >= 0) {
-        final userInfo = Uri.decodeComponent(body.substring(0, atIdx));
+        final userInfo = _safeDecodeComponent(body.substring(0, atIdx));
         hostPort = body.substring(atIdx + 1);
         final colonIdx = userInfo.indexOf(':');
         if (colonIdx >= 0) {
@@ -553,7 +626,7 @@ class UriParser {
           user = userInfo;
         }
       }
-      final (server, port) = _parseHostPort(hostPort);
+      final (server, port) = _parseHostPort(hostPort, defaultPort: 1080);
       return ProxyProfile(
         name: name ?? 'SOCKS5 $server',
         protocol: 'socks',
@@ -563,7 +636,7 @@ class UriParser {
         password: password,
         tls: false,
         rawUri: uri,
-        isValid: server.isNotEmpty,
+        isValid: server.isNotEmpty && _isValidPort(port),
       );
     } catch (_) {
       return ProxyProfile(protocol: 'socks', server: '', rawUri: uri);
@@ -581,9 +654,9 @@ class UriParser {
       String user = '';
       String password = '';
       String hostPort = body;
-      final atIdx = body.indexOf('@');
+      final atIdx = body.lastIndexOf('@');
       if (atIdx >= 0) {
-        final userInfo = Uri.decodeComponent(body.substring(0, atIdx));
+        final userInfo = _safeDecodeComponent(body.substring(0, atIdx));
         hostPort = body.substring(atIdx + 1);
         final colonIdx = userInfo.indexOf(':');
         if (colonIdx >= 0) {
@@ -596,7 +669,7 @@ class UriParser {
       if (hostPort.contains('/')) {
         hostPort = hostPort.substring(0, hostPort.indexOf('/'));
       }
-      final (server, port) = _parseHostPort(hostPort);
+      final (server, port) = _parseHostPort(hostPort, defaultPort: 8080);
       return ProxyProfile(
         name: name ?? 'HTTP $server:$port',
         protocol: 'http',
@@ -606,7 +679,7 @@ class UriParser {
         password: password,
         tls: false,
         rawUri: uri,
-        isValid: server.isNotEmpty,
+        isValid: server.isNotEmpty && _isValidPort(port),
       );
     } catch (_) {
       return ProxyProfile(protocol: 'http', server: '', rawUri: uri);
@@ -625,9 +698,9 @@ class UriParser {
       String user = 'root';
       String password = '';
       String hostPort = body;
-      final atIdx = body.indexOf('@');
+      final atIdx = body.lastIndexOf('@');
       if (atIdx >= 0) {
-        final userInfo = Uri.decodeComponent(body.substring(0, atIdx));
+        final userInfo = _safeDecodeComponent(body.substring(0, atIdx));
         hostPort = body.substring(atIdx + 1);
         final colonIdx = userInfo.indexOf(':');
         if (colonIdx >= 0) {
@@ -637,20 +710,20 @@ class UriParser {
           user = userInfo;
         }
       }
-      final (server, port) = _parseHostPort(hostPort);
+      final (server, port) = _parseHostPort(hostPort, defaultPort: 22);
       final pk = params['pk'];
       return ProxyProfile(
         name: name ?? 'SSH $server',
         protocol: 'ssh',
         server: server,
-        port: port > 0 ? port : 22,
+        port: port,
         user: user,
         password: password,
         sshPrivateKey: pk != null ? _base64Decode(pk) : '',
         sshHostKeyAlgo: params['hka'] ?? '',
         tls: false,
         rawUri: uri,
-        isValid: server.isNotEmpty,
+        isValid: server.isNotEmpty && _isValidPort(port),
       );
     } catch (_) {
       return ProxyProfile(protocol: 'ssh', server: '', rawUri: uri);
@@ -659,28 +732,50 @@ class UriParser {
 
   // ── Утилиты ───────────────────────────────────────────────────────────────
 
-  static (String server, int port) _parseHostPort(String hostPort) {
-    if (hostPort.startsWith('[')) {
-      // IPv6: [::1]:port
-      final close = hostPort.indexOf(']');
-      if (close < 0) return (hostPort, 443);
-      final host = hostPort.substring(1, close);
-      final rest = hostPort.substring(close + 1);
-      final port =
-          rest.startsWith(':') ? (int.tryParse(rest.substring(1)) ?? 443) : 443;
-      return (host, port);
+  static bool _isValidPort(int port) => port >= 1 && port <= 65535;
+
+  static bool _parseBoolFlag(String? value) {
+    if (value == null) return false;
+    final lower = value.trim().toLowerCase();
+    return lower == '1' || lower == 'true' || lower == 'yes';
+  }
+
+  static String _safeDecodeComponent(String input) {
+    try {
+      return Uri.decodeComponent(input);
+    } catch (_) {
+      return input;
     }
-    final colonIdx = hostPort.lastIndexOf(':');
-    if (colonIdx < 0) return (hostPort, 443);
-    final server = hostPort.substring(0, colonIdx);
-    final port = int.tryParse(hostPort.substring(colonIdx + 1)) ?? 443;
-    return (server, port);
+  }
+
+  static (String server, int port) _parseHostPort(
+    String hostPort, {
+    int defaultPort = 443,
+  }) {
+    final cleaned = hostPort.trim();
+    if (cleaned.startsWith('[')) {
+      // IPv6: [::1]:port
+      final close = cleaned.indexOf(']');
+      if (close < 0) return ('', -1);
+      final host = cleaned.substring(1, close).trim();
+      final rest = cleaned.substring(close + 1);
+      if (rest.isEmpty) return (host, defaultPort);
+      if (!rest.startsWith(':')) return ('', -1);
+      final port = int.tryParse(rest.substring(1)) ?? -1;
+      return (host, _isValidPort(port) ? port : -1);
+    }
+    final colonIdx = cleaned.lastIndexOf(':');
+    if (colonIdx < 0) return (cleaned, defaultPort);
+    final server = cleaned.substring(0, colonIdx).trim();
+    final port = int.tryParse(cleaned.substring(colonIdx + 1)) ?? -1;
+    return (server, _isValidPort(port) ? port : -1);
   }
 
   static String? _extractFragment(String body) {
     final idx = body.lastIndexOf('#');
     if (idx < 0) return null;
-    return Uri.decodeComponent(body.substring(idx + 1)).trim();
+    final decoded = _safeDecodeComponent(body.substring(idx + 1)).trim();
+    return decoded.isEmpty ? null : decoded;
   }
 
   static Map<String, String>? _extractQuery(String body) {
@@ -691,8 +786,8 @@ class UriParser {
     for (final part in qs.split('&')) {
       final eq = part.indexOf('=');
       if (eq < 0) continue;
-      final k = Uri.decodeComponent(part.substring(0, eq));
-      final v = Uri.decodeComponent(part.substring(eq + 1));
+      final k = _safeDecodeComponent(part.substring(0, eq));
+      final v = _safeDecodeComponent(part.substring(eq + 1));
       map[k] = v;
     }
     return map.isEmpty ? null : map;

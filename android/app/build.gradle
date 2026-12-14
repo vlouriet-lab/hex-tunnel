@@ -1,3 +1,7 @@
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+
 plugins {
     id "com.android.application"
     id "kotlin-android"
@@ -14,12 +18,12 @@ if (localPropertiesFile.exists()) {
 
 def flutterVersionCode = localProperties.getProperty('flutter.versionCode')
 if (flutterVersionCode == null) {
-    flutterVersionCode = '2002'
+    flutterVersionCode = '2100'
 }
 
 def flutterVersionName = localProperties.getProperty('flutter.versionName')
 if (flutterVersionName == null) {
-    flutterVersionName = '1.0'
+    flutterVersionName = '2.1.0'
 }
 
 def keyProperties = new Properties()
@@ -29,6 +33,12 @@ if (keyPropertiesFile.exists()) {
         keyProperties.load(reader)
     }
 }
+
+def requireReleaseSigning = (
+    (System.getenv('REQUIRE_RELEASE_SIGNING') ?: project.findProperty('requireReleaseSigning') ?: 'false')
+        .toString()
+        .equalsIgnoreCase('true')
+)
 
 android {
     namespace "com.sota.hexdecensor"
@@ -72,8 +82,14 @@ android {
         release {
             if (keyPropertiesFile.exists()) {
                 signingConfig signingConfigs.release
+            } else if (requireReleaseSigning) {
+                throw new GradleException(
+                    "Release signing is required (REQUIRE_RELEASE_SIGNING=true), " +
+                    "but android/key.properties was not found."
+                )
             } else {
-                // No key.properties → fall back to debug signing (quasi-release / side-load build).
+                // Local-only unsigned/debug-signed smoke build fallback.
+                // Release CI always sets REQUIRE_RELEASE_SIGNING=true.
                 signingConfig signingConfigs.debug
             }
             minifyEnabled true
@@ -87,16 +103,77 @@ flutter {
     source '../..'
 }
 
+def computeSha256 = { File target ->
+    def digest = MessageDigest.getInstance('SHA-256')
+    target.withInputStream { stream ->
+        byte[] buffer = new byte[65536]
+        int read
+        while ((read = stream.read(buffer)) != -1) {
+            digest.update(buffer, 0, read)
+        }
+    }
+    return digest.digest().collect { String.format('%02x', it) }.join('')
+}
+
 def libboxAar = file('libs/libbox.aar')
-def libboxUrl = 'https://github.com/vlouriet-lab/hex-tunnel/releases/download/libbox-deps/libbox.aar'
+def libboxUrl = (
+    System.getenv('LIBBOX_URL')
+        ?: project.findProperty('libboxUrl')
+        ?: 'https://github.com/vlouriet-lab/hex-tunnel/releases/download/libbox-deps/libbox.aar'
+).toString().trim()
+def libboxExpectedSha256 = (
+    System.getenv('LIBBOX_SHA256')
+        ?: project.findProperty('libboxSha256')
+        ?: '929198281f437315164f6970faf2b22e9ed7911fd11e5746abd696db46732099'
+).toString().trim().toLowerCase(Locale.ROOT)
 
 task downloadLibbox {
     doLast {
-        if (!libboxAar.exists()) {
-            println "Downloading libbox.aar from ${libboxUrl}..."
-            libboxAar.parentFile.mkdirs()
-            new URL(libboxUrl).withInputStream { i ->
-                libboxAar.withOutputStream { it << i }
+        if (libboxExpectedSha256.length() != 64 || !(libboxExpectedSha256 ==~ /[0-9a-f]{64}/)) {
+            throw new GradleException("Invalid libboxSha256 property: must be a 64-char hex SHA-256 digest.")
+        }
+
+        if (libboxAar.exists()) {
+            def existingSha = computeSha256(libboxAar)
+            if (existingSha == libboxExpectedSha256) {
+                return
+            }
+            println "Existing libbox.aar SHA-256 mismatch (got ${existingSha}, expected ${libboxExpectedSha256}); re-downloading..."
+            libboxAar.delete()
+        }
+
+        if (!libboxUrl.startsWith('https://')) {
+            throw new GradleException("Refusing to download libbox.aar over non-HTTPS URL: ${libboxUrl}")
+        }
+
+        println "Downloading libbox.aar from ${libboxUrl}..."
+        libboxAar.parentFile.mkdirs()
+        def tmpFile = file('libs/libbox.aar.tmp')
+        try {
+            def conn = new URI(libboxUrl).toURL().openConnection()
+            conn.setConnectTimeout(15000)
+            conn.setReadTimeout(120000)
+            conn.getInputStream().withCloseable { input ->
+                tmpFile.withOutputStream { output -> output << input }
+            }
+            def actualSha = computeSha256(tmpFile)
+            if (actualSha != libboxExpectedSha256) {
+                throw new GradleException(
+                    "libbox.aar SHA-256 verification failed!\n" +
+                    "  Expected: ${libboxExpectedSha256}\n" +
+                    "  Actual:   ${actualSha}\n" +
+                    "  URL:      ${libboxUrl}"
+                )
+            }
+            Files.move(
+                tmpFile.toPath(),
+                libboxAar.toPath(),
+                StandardCopyOption.REPLACE_EXISTING
+            )
+            println "Verified libbox.aar SHA-256: ${actualSha}"
+        } finally {
+            if (tmpFile.exists()) {
+                tmpFile.delete()
             }
         }
     }
@@ -108,7 +185,7 @@ dependencies {
     implementation 'androidx.core:core-ktx:1.12.0'
     implementation 'androidx.lifecycle:lifecycle-service:2.7.0'
 
-    // sing-box libbox Android library (libbox.aar must be in android/app/libs/)
-    implementation fileTree(dir: 'libs', include: ['*.aar', '*.jar'])
+    // sing-box libbox Android library (verified by downloadLibbox SHA-256 check)
+    implementation files('libs/libbox.aar')
     implementation 'androidx.security:security-crypto:1.1.0-alpha06'
 }

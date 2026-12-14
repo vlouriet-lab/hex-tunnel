@@ -28,7 +28,7 @@ class KeyAnalysisService {
 
   static Future<KeyAnalysisResult> analyzeUri(
     String rawUri, {
-    bool withNetworkChecks = true,
+    bool withNetworkChecks = false,
   }) async {
     final uri = rawUri.trim();
     final scheme = _extractScheme(uri);
@@ -44,7 +44,7 @@ class KeyAnalysisService {
         },
         networkInfo: const {},
         notes: const [
-          'Ключ не распознан как vless://, ss://, trojan:// или tuic://.',
+          'Ключ не распознан. Поддерживаются vless://, ss://, trojan://, tuic://, vmess://, hysteria://, hy2://, wireguard://, awg://, socks5://, ssh://.',
         ],
       );
     }
@@ -150,7 +150,7 @@ class KeyAnalysisService {
     List<String> notes,
   ) async {
     try {
-      final uri = Uri.parse('https://ipwho.is/$ip');
+      final uri = Uri.parse('https://ipwho.is/${Uri.encodeComponent(ip)}');
       final data = await _fetchJson(uri);
       final success = data['success'] == true;
       if (!success) {
@@ -180,7 +180,8 @@ class KeyAnalysisService {
     List<String> notes,
   ) async {
     try {
-      final uri = Uri.parse('https://rdap.org/domain/$domain');
+      final uri =
+          Uri.parse('https://rdap.org/domain/${Uri.encodeComponent(domain)}');
       final data = await _fetchJson(uri);
       final ldh = _asString(data['ldhName']);
       if (ldh.isNotEmpty) {
